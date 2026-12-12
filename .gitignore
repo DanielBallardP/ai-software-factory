@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+
+# Factory runtime artifacts (cloned target repos, git worktrees, checkpoints)
+.factory/
+worktrees/
+*.db
+*.sqlite3
+*.jsonl
