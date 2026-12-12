@@ -1,0 +1,167 @@
+"""Typed runtime settings (.env) and version-controlled target repository policy (YAML).
+
+Keeping secrets/provider credentials (RuntimeSettings) strictly separate from
+declarative repository rules (RepoPolicyConfig) lets one factory engine govern
+any target repository safely, while failing closed on malformed policy files.
+"""
+
+import re
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+class IntakePolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    trigger_label: str = Field(min_length=1)
+    allowed_actors: list[str] = Field(min_length=1)
+    require_spec_approval: bool = True
+
+    @field_validator("trigger_label")
+    @classmethod
+    def strip_trigger_label(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("trigger_label must not be blank")
+        return cleaned
+
+    @field_validator("allowed_actors")
+    @classmethod
+    def validate_allowed_actors(cls, actors: list[str]) -> list[str]:
+        cleaned = [actor.strip() for actor in actors if actor.strip()]
+        if not cleaned:
+            raise ValueError(
+                "allowed_actors must contain at least one non-empty GitHub username "
+                "(fail-closed public-repo protection)"
+            )
+        return cleaned
+
+
+class BudgetPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_rework_iterations: int = Field(default=2, ge=0, le=10)
+    max_builder_steps: int = Field(default=25, ge=1, le=100)
+    max_issue_cost_usd: float = Field(default=2.0, gt=0.0)
+    command_timeout_s: int = Field(default=120, ge=5, le=900)
+
+
+class SandboxPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    image: str = Field(min_length=1)
+    network_disabled: bool = True
+    memory_limit: str = Field(default="2g", min_length=2)
+    cpu_limit: float = Field(default=2.0, gt=0.0)
+
+
+class DeterministicGatePolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    commands: list[str] = Field(min_length=1)
+    enable_gitleaks: bool = True
+    enable_bandit: bool = True
+
+    @field_validator("commands")
+    @classmethod
+    def validate_commands(cls, commands: list[str]) -> list[str]:
+        cleaned = [cmd.strip() for cmd in commands if cmd.strip()]
+        if not cleaned:
+            raise ValueError("deterministic_gate.commands must not be empty")
+        return cleaned
+
+
+class RiskPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_low_risk_files: int = Field(default=5, ge=1)
+    max_low_risk_lines: int = Field(default=250, ge=1)
+    high_risk_paths: list[str] = Field(default_factory=list)
+
+
+class RepoPolicyConfig(BaseModel):
+    """Declarative policy loaded from configs/<target>.yaml.
+
+    Uses extra='forbid' so typos in security keys (e.g. 'allowed_actor' instead
+    of 'allowed_actors') fail loudly at startup instead of silently weakening checks.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    repo: str
+    default_branch: str = Field(default="main", min_length=1)
+    intake: IntakePolicy
+    budgets: BudgetPolicy = Field(default_factory=BudgetPolicy)
+    sandbox: SandboxPolicy
+    deterministic_gate: DeterministicGatePolicy
+    risk_policy: RiskPolicy = Field(default_factory=RiskPolicy)
+
+    @field_validator("repo")
+    @classmethod
+    def validate_repo_slug(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _REPO_PATTERN.fullmatch(cleaned):
+            raise ValueError(
+                f"Invalid repo slug {value!r}; expected 'owner/name' format"
+            )
+        return cleaned
+
+    @property
+    def owner(self) -> str:
+        return self.repo.split("/", 1)[0]
+
+    @property
+    def repo_name(self) -> str:
+        return self.repo.split("/", 1)[1]
+
+    @property
+    def clone_url(self) -> str:
+        return f"https://github.com/{self.repo}.git"
+
+
+def load_repo_policy(path: Path) -> RepoPolicyConfig:
+    """Load and strictly validate a target repository policy YAML file."""
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: policy YAML must be a mapping")
+    return RepoPolicyConfig.model_validate(raw)
+
+
+class RuntimeSettings(BaseSettings):
+    """Host/orchestrator environment settings (never mounted inside Builder sandbox)."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_prefix="ASF_",
+        extra="ignore",
+    )
+
+    llm_provider: Literal["openai_compatible", "gemini"] = "openai_compatible"
+    llm_base_url: str = "http://localhost:1234/v1"
+    llm_api_key: str = "not-needed"
+    llm_model: str = "google/gemma-4-12b-qat"
+
+    github_token: str = ""
+    workspace_dir: Path = Path(".factory")
+    config_path: Path = Path("configs/project-assistant.yaml")
+
+    @model_validator(mode="after")
+    def validate_provider_credentials(self) -> "RuntimeSettings":
+        if self.llm_provider == "gemini" and (
+            not self.llm_api_key or self.llm_api_key == "not-needed"
+        ):
+            raise ValueError("ASF_LLM_API_KEY is required when ASF_LLM_PROVIDER=gemini")
+        return self
+
+
+@lru_cache
+def get_runtime_settings() -> RuntimeSettings:
+    """Return process-wide cached runtime settings."""
+    return RuntimeSettings()

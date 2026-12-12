@@ -1,0 +1,99 @@
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from software_factory.config import (
+    RepoPolicyConfig,
+    RuntimeSettings,
+    load_repo_policy,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PROJECT_ASSISTANT_CONFIG = REPO_ROOT / "configs" / "project-assistant.yaml"
+
+
+def test_loads_project_assistant_policy():
+    policy = load_repo_policy(PROJECT_ASSISTANT_CONFIG)
+
+    assert policy.repo == "DanielBallardP/project-assistant"
+    assert policy.owner == "DanielBallardP"
+    assert policy.repo_name == "project-assistant"
+    assert policy.clone_url == "https://github.com/DanielBallardP/project-assistant.git"
+    assert policy.intake.trigger_label == "ai-factory"
+    assert policy.intake.allowed_actors == ["DanielBallardP"]
+    assert policy.sandbox.network_disabled is True
+    assert "src/project_assistant/auth.py" in policy.risk_policy.high_risk_paths
+
+
+def test_policy_rejects_unknown_keys_loudly(tmp_path: Path):
+    bad_yaml = tmp_path / "typo.yaml"
+    bad_yaml.write_text(
+        """
+repo: "DanielBallardP/project-assistant"
+intake:
+  trigger_label: "ai-factory"
+  allowed_actor: ["DanielBallardP"]
+sandbox:
+  image: "asf-sandbox:latest"
+deterministic_gate:
+  commands: ["uv run pytest"]
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValidationError):
+        load_repo_policy(bad_yaml)
+
+
+def test_policy_fails_closed_when_allowed_actors_empty():
+    with pytest.raises(ValidationError, match="allowed_actors"):
+        RepoPolicyConfig.model_validate(
+            {
+                "repo": "DanielBallardP/project-assistant",
+                "intake": {
+                    "trigger_label": "ai-factory",
+                    "allowed_actors": ["   "],
+                },
+                "sandbox": {"image": "asf-sandbox:latest"},
+                "deterministic_gate": {"commands": ["uv run pytest"]},
+            }
+        )
+
+
+@pytest.mark.parametrize("bad_slug", ["project-assistant", "a/b/c", "bad slug/repo"])
+def test_policy_rejects_invalid_repo_slug(bad_slug: str):
+    with pytest.raises(ValidationError, match="owner/name"):
+        RepoPolicyConfig.model_validate(
+            {
+                "repo": bad_slug,
+                "intake": {
+                    "trigger_label": "ai-factory",
+                    "allowed_actors": ["DanielBallardP"],
+                },
+                "sandbox": {"image": "asf-sandbox:latest"},
+                "deterministic_gate": {"commands": ["uv run pytest"]},
+            }
+        )
+
+
+def test_runtime_settings_defaults_to_openai_compatible():
+    settings = RuntimeSettings(_env_file=None)
+
+    assert settings.llm_provider == "openai_compatible"
+    assert settings.llm_base_url == "http://localhost:1234/v1"
+    assert settings.workspace_dir == Path(".factory")
+
+
+def test_runtime_settings_gemini_requires_real_api_key():
+    with pytest.raises(ValidationError, match="ASF_LLM_API_KEY"):
+        RuntimeSettings(llm_provider="gemini", _env_file=None)
+
+    settings = RuntimeSettings(
+        llm_provider="gemini",
+        llm_api_key="AIza-test-key",
+        llm_model="gemini-3.5-flash",
+        _env_file=None,
+    )
+    assert settings.llm_provider == "gemini"
+    assert settings.llm_api_key == "AIza-test-key"

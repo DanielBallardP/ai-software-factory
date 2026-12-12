@@ -1,0 +1,49 @@
+# Target repository policy for DanielBallardP/project-assistant
+# Engine code stays repo-agnostic; security and execution rules live here.
+
+repo: "DanielBallardP/project-assistant"
+default_branch: "main"
+
+intake:
+  # Public-repo safety: only issues explicitly labeled by an allowed actor trigger the factory.
+  trigger_label: "ai-factory"
+  allowed_actors:
+    - "DanielBallardP"
+  require_spec_approval: true
+
+budgets:
+  max_rework_iterations: 2
+  max_builder_steps: 25
+  max_issue_cost_usd: 2.00
+  command_timeout_s: 120
+
+sandbox:
+  image: "asf-project-assistant-sandbox:latest"
+  network_disabled: true
+  memory_limit: "2g"
+  cpu_limit: 2.0
+
+deterministic_gate:
+  commands:
+    - "uv run ruff check ."
+    - "uv run ruff format --check ."
+    - "uv run pytest -v"
+  enable_gitleaks: true
+  enable_bandit: true
+
+risk_policy:
+  # Enforced in Slice 3 (fail-closed: LLM Approver can only escalate, never downgrade).
+  max_low_risk_files: 5
+  max_low_risk_lines: 250
+  high_risk_paths:
+    - "src/project_assistant/auth.py"
+    - "src/project_assistant/sql_tool.py"
+    - "src/project_assistant/guardrails.py"
+    - "src/project_assistant/config.py"
+    - "src/project_assistant/rate_limit.py"
+    - "data/schema.sql"
+    - "Dockerfile"
+    - ".github/workflows/**"
+    - "deploy/**"
+    - "pyproject.toml"
+    - "uv.lock"
