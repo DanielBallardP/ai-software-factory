@@ -2,8 +2,6 @@
 
 Autonomous multi-agent SDLC harness (LangGraph + Docker) turning GitHub issues into tested, security-reviewed PRs with deterministic gates and risk-tiered HITL approval.
 
-> Built step-by-step as a practical DIY walkthrough targeting [`DanielBallardP/project-assistant`](https://github.com/DanielBallardP/project-assistant).
-
 ## Buildout Progress
 
 - **Slice 1 (In Progress):** Authorized Intake → Spec-Writer → Git Worktree + Docker Sandbox Builder → Hard Deterministic Gate → Draft PR
