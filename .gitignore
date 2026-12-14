@@ -20,3 +20,4 @@ worktrees/
 *.db
 *.sqlite3
 *.jsonl
+.vscode/settings.json
