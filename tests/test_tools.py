@@ -4,12 +4,19 @@ from pathlib import Path
 import pytest
 
 from software_factory import tools as tools_module
+from software_factory.sandbox import SandboxError
+from software_factory.state import CommandResult
 from software_factory.tools import (
+    build_builder_tools,
     build_readonly_tools,
+    delete_repo_file,
+    edit_repo_file,
     list_repo_files,
     read_git_log,
     read_repo_file,
+    run_sandbox_command,
     search_repo_code,
+    write_repo_file,
 )
 
 
@@ -265,3 +272,197 @@ def test_build_readonly_tools_exposes_expected_names_schemas_and_behavior(
     assert '1: MSG = "hi"' in by_name["read_file"].invoke({"path": "hello.py"})
     assert by_name["search_code"].invoke({"query": "MSG"}) == 'hello.py:1: MSG = "hi"'
     assert "initial commit" in by_name["git_log"].invoke({"limit": 5})
+
+
+# --- 6. write_repo_file, edit_repo_file, delete_repo_file ---
+
+
+def test_write_repo_file_creates_parents_and_normalizes_crlf(
+    sample_repo: Path,
+) -> None:
+    msg = write_repo_file(sample_repo, "src/new_pkg/mod.py", "a = 1\r\nb = 2\r\n")
+    assert "Wrote 2 lines" in msg
+    assert "src/new_pkg/mod.py" in msg
+
+    raw = (sample_repo / "src" / "new_pkg" / "mod.py").read_bytes()
+    assert raw == b"a = 1\nb = 2\n"
+
+
+def test_write_repo_file_blocks_unsafe_paths_dirs_oversize_and_oserror(
+    sample_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert write_repo_file(sample_repo, "../outside.py", "x = 1").startswith("Error:")
+    assert write_repo_file(sample_repo, ".git/config", "bad").startswith("Error:")
+    assert "directory" in write_repo_file(sample_repo, "src", "bad")
+    # Attempting to write under an existing regular file hits OSError cleanly
+    assert write_repo_file(sample_repo, "README.md/child.txt", "bad").startswith(
+        "Error:"
+    )
+
+    monkeypatch.setattr(tools_module, "_MAX_WRITE_BYTES", 10)
+    assert "exceeds maximum write size" in write_repo_file(
+        sample_repo, "big.txt", "x" * 20
+    )
+
+
+def test_edit_repo_file_replaces_unique_match_and_normalizes_crlf(
+    sample_repo: Path,
+) -> None:
+    target = sample_repo / "crlf.py"
+    target.write_bytes(b"def f():\r\n    return 1\r\n")
+
+    msg = edit_repo_file(sample_repo, "crlf.py", "return 1", "return 2")
+    assert msg == "Updated crlf.py (replaced 1 occurrence)."
+    assert target.read_bytes() == b"def f():\n    return 2\n"
+
+
+def test_edit_repo_file_rejects_missing_ambiguous_binary_and_unsafe_paths(
+    sample_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (sample_repo / "dup.py").write_text("x = 1\nx = 1\n", encoding="utf-8")
+    (sample_repo / "bin.dat").write_bytes(b"\x00\x01\x02")
+
+    assert edit_repo_file(sample_repo, "dup.py", "", "y").startswith("Error:")
+    assert "not found" in edit_repo_file(sample_repo, "dup.py", "z = 9", "z = 10")
+    assert "matched 2 times" in edit_repo_file(sample_repo, "dup.py", "x = 1", "x = 2")
+    assert "File not found" in edit_repo_file(sample_repo, "nope.py", "a", "b")
+    assert "directory" in edit_repo_file(sample_repo, "src", "a", "b")
+    assert "binary or not valid UTF-8" in edit_repo_file(
+        sample_repo, "bin.dat", "a", "b"
+    )
+    assert edit_repo_file(sample_repo, "../outside.py", "a", "b").startswith("Error:")
+    assert edit_repo_file(sample_repo, ".git/HEAD", "main", "dev").startswith("Error:")
+
+    monkeypatch.setattr(tools_module, "_MAX_WRITE_BYTES", 10)
+    assert "exceeds maximum size" in edit_repo_file(
+        sample_repo, "README.md", "Welcome!", "x" * 50
+    )
+
+
+def test_delete_repo_file_deletes_regular_file_and_blocks_unsafe_targets(
+    sample_repo: Path,
+) -> None:
+    assert delete_repo_file(sample_repo, "README.md") == "Deleted README.md."
+    assert not (sample_repo / "README.md").exists()
+
+    assert "File not found" in delete_repo_file(sample_repo, "README.md")
+    assert "directory" in delete_repo_file(sample_repo, "src")
+    assert delete_repo_file(sample_repo, "../outside.txt").startswith("Error:")
+    assert delete_repo_file(sample_repo, ".git/HEAD").startswith("Error:")
+
+
+# --- 7. run_sandbox_command & build_builder_tools ---
+
+
+class _FakeRunner:
+    def __init__(self, result: CommandResult | Exception) -> None:
+        self._result = result
+        self.calls: list[tuple[str, Path, int]] = []
+
+    def run(self, command: str, *, workdir: Path, timeout_s: int) -> CommandResult:
+        self.calls.append((command, workdir, timeout_s))
+        if isinstance(self._result, Exception):
+            raise self._result
+        return self._result
+
+
+def test_run_sandbox_command_formats_pass_fail_timeout_and_truncation(
+    sample_repo: Path,
+) -> None:
+    ok_runner = _FakeRunner(
+        CommandResult(
+            command="uv run pytest",
+            exit_code=0,
+            stdout="HEAD_" + ("x" * 50) + "TAIL_OK",
+            duration_s=1.25,
+        )
+    )
+    ok_out = run_sandbox_command(
+        ok_runner, sample_repo, "  uv run pytest  ", timeout_s=60, max_output_chars=15
+    )
+    assert "PASS (exit 0) (1.2s)" in ok_out
+    assert "TAIL_OK" in ok_out
+    assert "HEAD_" not in ok_out
+    assert "chars truncated" in ok_out
+    assert ok_runner.calls == [("uv run pytest", sample_repo, 60)]
+
+    fail_runner = _FakeRunner(
+        CommandResult(command="ruff check .", exit_code=1, stderr="F401 unused")
+    )
+    fail_out = run_sandbox_command(
+        fail_runner, sample_repo, "ruff check .", timeout_s=30
+    )
+    assert "FAIL (exit 1)" in fail_out
+    assert "F401 unused" in fail_out
+
+    timeout_runner = _FakeRunner(
+        CommandResult(
+            command="sleep 99", exit_code=None, timed_out=True, duration_s=5.0
+        )
+    )
+    timeout_out = run_sandbox_command(
+        timeout_runner, sample_repo, "sleep 99", timeout_s=5
+    )
+    assert "TIMED OUT after 5s" in timeout_out
+    assert "(no output)" in timeout_out
+
+
+def test_run_sandbox_command_handles_errors_and_invalid_parameters(
+    sample_repo: Path,
+) -> None:
+    err_runner = _FakeRunner(SandboxError("Docker daemon unreachable"))
+    assert run_sandbox_command(err_runner, sample_repo, "   ", timeout_s=10).startswith(
+        "Error: command must not be empty"
+    )
+    assert "Docker daemon unreachable" in run_sandbox_command(
+        err_runner, sample_repo, "pytest", timeout_s=10
+    )
+
+    with pytest.raises(ValueError, match="timeout_s"):
+        run_sandbox_command(err_runner, sample_repo, "pytest", timeout_s=0)
+    with pytest.raises(ValueError, match="max_output_chars"):
+        run_sandbox_command(
+            err_runner, sample_repo, "pytest", timeout_s=10, max_output_chars=0
+        )
+
+
+def test_build_builder_tools_exposes_all_tools_and_executes_against_worktree(
+    sample_repo: Path,
+) -> None:
+    runner = _FakeRunner(
+        CommandResult(command="pytest", exit_code=0, stdout="1 passed")
+    )
+
+    with pytest.raises(ValueError, match="command_timeout_s"):
+        build_builder_tools(sample_repo, runner=runner, command_timeout_s=0)
+
+    tools = build_builder_tools(sample_repo, runner=runner, command_timeout_s=45)
+    by_name = {t.name: t for t in tools}
+
+    assert list(by_name) == [
+        "list_files",
+        "read_file",
+        "search_code",
+        "git_log",
+        "write_file",
+        "edit_file",
+        "delete_file",
+        "run_command",
+    ]
+
+    assert "Wrote 1 lines" in by_name["write_file"].invoke(
+        {"path": "tmp_file.py", "content": "X = 1\n"}
+    )
+    assert "replaced 1 occurrence" in by_name["edit_file"].invoke(
+        {"path": "tmp_file.py", "old_text": "X = 1", "new_text": "X = 2"}
+    )
+    assert (sample_repo / "tmp_file.py").read_text(encoding="utf-8") == "X = 2\n"
+
+    cmd_out = by_name["run_command"].invoke({"command": "pytest"})
+    assert "PASS (exit 0)" in cmd_out
+    assert runner.calls == [("pytest", sample_repo.resolve(), 45)]
+
+    assert (
+        by_name["delete_file"].invoke({"path": "tmp_file.py"}) == "Deleted tmp_file.py."
+    )
+    assert not (sample_repo / "tmp_file.py").exists()

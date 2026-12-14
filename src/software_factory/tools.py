@@ -11,7 +11,12 @@ from pathlib import Path
 
 from langchain_core.tools import BaseTool, tool
 
-from software_factory.sandbox import SandboxSecurityError, resolve_safe_path
+from software_factory.sandbox import (
+    CommandRunner,
+    SandboxError,
+    SandboxSecurityError,
+    resolve_safe_path,
+)
 
 _IGNORED_DIRS = frozenset(
     {
@@ -39,6 +44,8 @@ _MAX_SEARCH_FILE_BYTES = 512 * 1024
 _MAX_SEARCH_LINE_CHARS = 200
 _DEFAULT_GIT_LOG_LIMIT = 10
 _MAX_GIT_LOG_LIMIT = 50
+_MAX_WRITE_BYTES = 512 * 1024
+_MAX_CMD_OUTPUT_CHARS = 4_000
 
 
 def _iter_safe_files(root_resolved: Path, target: Path) -> list[Path]:
@@ -303,3 +310,200 @@ def build_readonly_tools(repo_root: Path) -> list[BaseTool]:
         return read_git_log(root, limit=limit)
 
     return [list_files, read_file, search_code, git_log]
+
+
+def _truncate_tail(text: str, max_chars: int) -> str:
+    """Keep the trailing max_chars of command output, where tracebacks live."""
+    if len(text) <= max_chars:
+        return text
+    omitted = len(text) - max_chars
+    return f"... ({omitted} chars truncated)\n{text[-max_chars:]}"
+
+
+def write_repo_file(repo_root: Path, path: str, content: str) -> str:
+    """Create or overwrite a UTF-8 text file inside repo_root (LF line endings)."""
+    try:
+        target = resolve_safe_path(repo_root, path)
+    except SandboxSecurityError as exc:
+        return f"Error: {exc}"
+
+    root_resolved = repo_root.resolve()
+    raw_target = root_resolved / Path(path.strip())
+    if raw_target.is_symlink():
+        return f"Error: Symlinks are not writable: {path!r}"
+    if target.is_dir():
+        return f"Error: Path is a directory, not a file: {path!r}"
+
+    normalized = content.replace("\r\n", "\n")
+    encoded = normalized.encode("utf-8")
+    if len(encoded) > _MAX_WRITE_BYTES:
+        return f"Error: Content exceeds maximum write size ({_MAX_WRITE_BYTES} bytes)."
+
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(normalized, encoding="utf-8", newline="\n")
+    except OSError as exc:
+        return f"Error: Failed to write {path!r}: {exc}"
+
+    rel_path = target.relative_to(root_resolved).as_posix()
+    line_count = len(normalized.splitlines())
+    return f"Wrote {line_count} lines ({len(encoded)} bytes) to {rel_path}."
+
+
+def edit_repo_file(
+    repo_root: Path,
+    path: str,
+    old_text: str,
+    new_text: str,
+) -> str:
+    """Replace one exact, unique occurrence of old_text with new_text in a file."""
+    if not old_text:
+        return "Error: old_text must not be empty."
+
+    try:
+        target = resolve_safe_path(repo_root, path)
+    except SandboxSecurityError as exc:
+        return f"Error: {exc}"
+
+    root_resolved = repo_root.resolve()
+    raw_target = root_resolved / Path(path.strip())
+    if raw_target.is_symlink():
+        return f"Error: Symlinks are not editable: {path!r}"
+    if not target.exists():
+        return f"Error: File not found: {path!r}"
+    if target.is_dir():
+        return f"Error: Path is a directory, not a file: {path!r}"
+
+    text = _read_utf8_text(target)
+    if text is None:
+        return f"Error: File is binary or not valid UTF-8 text: {path!r}"
+
+    rel_path = target.relative_to(root_resolved).as_posix()
+    normalized_original = text.replace("\r\n", "\n")
+    normalized_old = old_text.replace("\r\n", "\n")
+    normalized_new = new_text.replace("\r\n", "\n")
+
+    occurrences = normalized_original.count(normalized_old)
+    if occurrences == 0:
+        return f"Error: old_text not found in {rel_path}."
+    if occurrences > 1:
+        return (
+            f"Error: old_text matched {occurrences} times in {rel_path}; "
+            "provide more surrounding context so the match is unique."
+        )
+
+    updated = normalized_original.replace(normalized_old, normalized_new, 1)
+    encoded = updated.encode("utf-8")
+    if len(encoded) > _MAX_WRITE_BYTES:
+        return f"Error: Resulting file exceeds maximum size ({_MAX_WRITE_BYTES} bytes)."
+
+    try:
+        target.write_text(updated, encoding="utf-8", newline="\n")
+    except OSError as exc:
+        return f"Error: Failed to update {path!r}: {exc}"
+    return f"Updated {rel_path} (replaced 1 occurrence)."
+
+
+def delete_repo_file(repo_root: Path, path: str) -> str:
+    """Delete a single regular file inside repo_root."""
+    try:
+        target = resolve_safe_path(repo_root, path)
+    except SandboxSecurityError as exc:
+        return f"Error: {exc}"
+
+    root_resolved = repo_root.resolve()
+    raw_target = root_resolved / Path(path.strip())
+    if raw_target.is_symlink():
+        return f"Error: Refusing to delete symlink: {path!r}"
+    if not target.exists():
+        return f"Error: File not found: {path!r}"
+    if target.is_dir():
+        return f"Error: Refusing to delete directory: {path!r}"
+
+    rel_path = target.relative_to(root_resolved).as_posix()
+    try:
+        target.unlink()
+    except OSError as exc:
+        return f"Error: Failed to delete {path!r}: {exc}"
+    return f"Deleted {rel_path}."
+
+
+def run_sandbox_command(
+    runner: CommandRunner,
+    worktree_root: Path,
+    command: str,
+    *,
+    timeout_s: int,
+    max_output_chars: int = _MAX_CMD_OUTPUT_CHARS,
+) -> str:
+    """Execute one shell command via CommandRunner and format bounded output."""
+    cleaned = command.strip()
+    if not cleaned:
+        return "Error: command must not be empty."
+    if timeout_s < 1:
+        raise ValueError("timeout_s must be at least 1")
+    if max_output_chars < 1:
+        raise ValueError("max_output_chars must be at least 1")
+
+    try:
+        result = runner.run(cleaned, workdir=worktree_root, timeout_s=timeout_s)
+    except SandboxError as exc:
+        return f"Error: Sandbox execution failed: {exc}"
+
+    if result.passed:
+        status = "PASS (exit 0)"
+    elif result.timed_out:
+        status = f"TIMED OUT after {timeout_s}s"
+    else:
+        status = f"FAIL (exit {result.exit_code})"
+
+    sections = [f"Status: {status} ({result.duration_s:.1f}s)"]
+    if result.stdout:
+        sections.append(f"stdout:\n{_truncate_tail(result.stdout, max_output_chars)}")
+    if result.stderr:
+        sections.append(f"stderr:\n{_truncate_tail(result.stderr, max_output_chars)}")
+    if not result.stdout and not result.stderr:
+        sections.append("(no output)")
+
+    return "\n\n".join(sections)
+
+
+def build_builder_tools(
+    worktree_root: Path,
+    *,
+    runner: CommandRunner,
+    command_timeout_s: int,
+) -> list[BaseTool]:
+    """Bind read, write, edit, delete, and sandboxed command tools to a worktree."""
+    if command_timeout_s < 1:
+        raise ValueError("command_timeout_s must be at least 1")
+
+    root = worktree_root.resolve()
+    readonly_tools = build_readonly_tools(root)
+
+    @tool
+    def write_file(path: str, content: str) -> str:
+        """Create or completely overwrite a UTF-8 text file in the worktree."""
+        return write_repo_file(root, path, content)
+
+    @tool
+    def edit_file(path: str, old_text: str, new_text: str) -> str:
+        """Replace one unique exact snippet of text inside an existing file."""
+        return edit_repo_file(root, path, old_text, new_text)
+
+    @tool
+    def delete_file(path: str) -> str:
+        """Delete a single file from the worktree."""
+        return delete_repo_file(root, path)
+
+    @tool
+    def run_command(command: str) -> str:
+        """Run a shell command inside the isolated Docker sandbox (pytest, ruff)."""
+        return run_sandbox_command(
+            runner,
+            root,
+            command,
+            timeout_s=command_timeout_s,
+        )
+
+    return [*readonly_tools, write_file, edit_file, delete_file, run_command]
