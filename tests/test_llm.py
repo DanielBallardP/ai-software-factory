@@ -1,0 +1,104 @@
+import pytest
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_openai import ChatOpenAI
+
+from software_factory.config import RuntimeSettings
+from software_factory.llm import build_chat_model
+
+
+def test_build_chat_model_openai_compatible() -> None:
+    secret_key = "sk-local-test-secret"
+    settings = RuntimeSettings(
+        llm_provider="openai_compatible",
+        llm_base_url="  http://localhost:1234/v1  ",
+        llm_api_key=secret_key,
+        llm_model="  google/gemma-4-12b-qat  ",
+        _env_file=None,
+    )
+
+    model = build_chat_model(
+        settings,
+        temperature=0.2,
+        timeout_s=45.0,
+        max_retries=3,
+    )
+
+    assert isinstance(model, ChatOpenAI)
+    assert model.model_name == "google/gemma-4-12b-qat"
+    assert model.openai_api_base == "http://localhost:1234/v1"
+    assert model.temperature == 0.2
+    assert model.request_timeout == 45.0
+    assert model.max_retries == 3
+    assert model.openai_api_key is not None
+    assert model.openai_api_key.get_secret_value() == secret_key
+    assert secret_key not in repr(model)
+
+
+def test_build_chat_model_gemini() -> None:
+    secret_key = "AIza-test-secret-key"
+    settings = RuntimeSettings(
+        llm_provider="gemini",
+        llm_api_key=secret_key,
+        llm_model="  gemini-3.5-flash  ",
+        _env_file=None,
+    )
+
+    model = build_chat_model(
+        settings,
+        temperature=0.0,
+        timeout_s=30.0,
+        max_retries=1,
+    )
+
+    assert isinstance(model, ChatGoogleGenerativeAI)
+    assert model.model == "gemini-3.5-flash"
+    assert model.temperature == 0.0
+    assert model.timeout == 30.0
+    assert model.max_retries == 1
+    assert model.google_api_key is not None
+    assert model.google_api_key.get_secret_value() == secret_key
+    assert secret_key not in repr(model)
+
+
+def test_build_chat_model_rejects_unsupported_provider() -> None:
+    settings = RuntimeSettings.model_construct(
+        llm_provider="unsupported_provider",
+        llm_base_url="http://localhost:1234/v1",
+        llm_api_key="not-needed",
+        llm_model="some-model",
+    )
+
+    with pytest.raises(ValueError, match="unsupported_provider"):
+        build_chat_model(settings)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_match"),
+    [
+        ({"temperature": -0.1}, "temperature"),
+        ({"timeout_s": 0.0}, "timeout_s"),
+        ({"timeout_s": -5.0}, "timeout_s"),
+        ({"max_retries": -1}, "max_retries"),
+    ],
+)
+def test_build_chat_model_rejects_invalid_numeric_parameters(
+    kwargs: dict[str, float | int], expected_match: str
+) -> None:
+    settings = RuntimeSettings(_env_file=None)
+
+    with pytest.raises(ValueError, match=expected_match):
+        build_chat_model(settings, **kwargs)
+
+
+def test_build_chat_model_rejects_blank_model_or_base_url() -> None:
+    blank_model = RuntimeSettings(llm_model="   ", _env_file=None)
+    with pytest.raises(ValueError, match="ASF_LLM_MODEL"):
+        build_chat_model(blank_model)
+
+    blank_url = RuntimeSettings(
+        llm_provider="openai_compatible",
+        llm_base_url="   ",
+        _env_file=None,
+    )
+    with pytest.raises(ValueError, match="ASF_LLM_BASE_URL"):
+        build_chat_model(blank_url)
