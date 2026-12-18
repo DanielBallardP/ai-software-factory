@@ -271,10 +271,14 @@ class WorktreeManager:
     def ensure_base_clone(
         self, clone_url: str, *, default_branch: str = "main"
     ) -> Path:
-        """Clone the target repo once, or fetch the latest default branch."""
+        """Clone the target repo once, or fetch and sync the latest default branch."""
         if (self._base_repo / ".git").exists():
             self._run_git(
                 ["fetch", "origin", default_branch],
+                cwd=self._base_repo,
+            )
+            self._run_git(
+                ["reset", "--hard", f"origin/{default_branch}"],
                 cwd=self._base_repo,
             )
             return self._base_repo

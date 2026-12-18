@@ -128,8 +128,10 @@ class PullRequestResult(BaseModel):
 class FactoryState(TypedDict, total=False):
     """The LangGraph graph state"""
 
+    issue_number: int
     issue: IssueInput
     spec: SpecDocument
+    spec_approved: bool
     branch_name: str
     worktree_path: str
     diff: str

@@ -307,3 +307,33 @@ def test_push_branch_redacts_token_on_git_error(
     error_text = str(exc_info.value)
     assert secret_token not in error_text
     assert "***" in error_text
+
+
+def test_ensure_base_clone_syncs_working_tree_with_origin(tmp_path: Path) -> None:
+    origin = tmp_path / "origin.git"
+    origin.mkdir()
+    _git(origin, "init", "--bare", "-b", "main")
+
+    seed = tmp_path / "seed"
+    _git(tmp_path, "clone", str(origin), str(seed))
+    _git(seed, "checkout", "-b", "main")
+    _git(seed, "config", "user.name", "Test Bot")
+    _git(seed, "config", "user.email", "test@example.com")
+    (seed / "version.txt").write_text("v1\n", encoding="utf-8")
+    _git(seed, "add", "version.txt")
+    _git(seed, "commit", "-m", "v1")
+    _git(seed, "push", "-u", "origin", "main")
+
+    base_repo = tmp_path / "base"
+    manager = WorktreeManager(base_repo, tmp_path / "worktrees")
+    manager.ensure_base_clone(str(origin), default_branch="main")
+    assert (base_repo / "version.txt").read_text(encoding="utf-8") == "v1\n"
+
+    # Advance origin and verify ensure_base_clone syncs the base clone working tree
+    (seed / "version.txt").write_text("v2\n", encoding="utf-8")
+    _git(seed, "add", "version.txt")
+    _git(seed, "commit", "-m", "v2")
+    _git(seed, "push", "origin", "main")
+
+    manager.ensure_base_clone(str(origin), default_branch="main")
+    assert (base_repo / "version.txt").read_text(encoding="utf-8") == "v2\n"
