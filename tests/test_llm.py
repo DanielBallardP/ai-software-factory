@@ -102,3 +102,31 @@ def test_build_chat_model_rejects_blank_model_or_base_url() -> None:
     )
     with pytest.raises(ValueError, match="ASF_LLM_BASE_URL"):
         build_chat_model(blank_url)
+
+
+def test_build_chat_model_inherits_runtime_settings_tuning_and_thinking_level() -> None:
+    openai_settings = RuntimeSettings(
+        llm_provider="openai_compatible",
+        llm_timeout_s=240.0,
+        llm_max_retries=5,
+        _env_file=None,
+    )
+    openai_model = build_chat_model(openai_settings)
+    assert isinstance(openai_model, ChatOpenAI)
+    assert openai_model.request_timeout == 240.0
+    assert openai_model.max_retries == 5
+
+    gemini_settings = RuntimeSettings(
+        llm_provider="gemini",
+        llm_api_key="AIza-test-secret-key",
+        llm_model="gemini-3.5-flash",
+        llm_timeout_s=150.0,
+        llm_max_retries=3,
+        llm_thinking_level="low",
+        _env_file=None,
+    )
+    gemini_model = build_chat_model(gemini_settings)
+    assert isinstance(gemini_model, ChatGoogleGenerativeAI)
+    assert gemini_model.timeout == 150.0
+    assert gemini_model.max_retries == 3
+    assert gemini_model.reasoning_effort == "low"

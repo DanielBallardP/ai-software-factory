@@ -5,7 +5,6 @@ from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage, BaseMessage
-from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import BaseModel
 
@@ -16,7 +15,11 @@ from software_factory.config import (
     RepoPolicyConfig,
     SandboxPolicy,
 )
-from software_factory.graph import FactoryDependencies, build_factory_graph
+from software_factory.graph import (
+    FactoryDependencies,
+    build_factory_graph,
+    build_memory_checkpointer,
+)
 from software_factory.sandbox import WorktreeManager
 from software_factory.state import (
     CommandResult,
@@ -262,7 +265,7 @@ def test_graph_rejects_unauthorized_and_invalid_issue_numbers(
         spec_model=spec_model,
         builder_model=builder_model,
     )
-    graph = build_factory_graph(deps, checkpointer=InMemorySaver())
+    graph = build_factory_graph(deps, checkpointer=build_memory_checkpointer())
 
     for bad_issue in (0, True):
         res = graph.invoke(
@@ -316,8 +319,11 @@ def test_graph_needs_clarification_posts_comment_and_stops(
 
 
 def test_graph_spec_approval_interrupt_reject_and_approve(
-    git_repo: Path, tmp_path: Path
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Enforce strict msgpack deserialization so unregistered types fail loudly
+    monkeypatch.setenv("LANGGRAPH_STRICT_MSGPACK", "true")
+
     # 1. Reject path
     gh_rej = FakeGitHubClient(_make_issue())
     wt_rej = LocalWorktreeManager(git_repo, tmp_path / "wt-rej")
@@ -332,7 +338,7 @@ def test_graph_spec_approval_interrupt_reject_and_approve(
             spec_model=spec_rej,
             builder_model=builder_rej,
         ),
-        checkpointer=InMemorySaver(),
+        checkpointer=build_memory_checkpointer(),
     )
     cfg_rej = {"configurable": {"thread_id": "rej-42"}}
 
@@ -361,7 +367,7 @@ def test_graph_spec_approval_interrupt_reject_and_approve(
             builder_model=FakeBuilderModel(_edit_value_responses(2)),
             github_token="ghp_test_token",
         ),
-        checkpointer=InMemorySaver(),
+        checkpointer=build_memory_checkpointer(),
     )
     cfg_ok = {"configurable": {"thread_id": "ok-42"}}
 
