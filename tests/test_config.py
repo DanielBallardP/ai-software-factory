@@ -82,7 +82,34 @@ def test_runtime_settings_defaults_to_openai_compatible():
 
     assert settings.llm_provider == "openai_compatible"
     assert settings.llm_base_url == "http://localhost:1234/v1"
+    assert settings.llm_timeout_s == 180.0
+    assert settings.llm_max_retries == 4
+    assert settings.llm_thinking_level is None
     assert settings.workspace_dir == Path(".factory")
+
+
+def test_runtime_settings_normalizes_and_validates_llm_tuning():
+    blank = RuntimeSettings(llm_thinking_level="   ", _env_file=None)
+    assert blank.llm_thinking_level is None
+
+    upper = RuntimeSettings(
+        llm_timeout_s=90.0,
+        llm_max_retries=6,
+        llm_thinking_level="  LOW  ",
+        _env_file=None,
+    )
+    assert upper.llm_timeout_s == 90.0
+    assert upper.llm_max_retries == 6
+    assert upper.llm_thinking_level == "low"
+
+    with pytest.raises(ValidationError):
+        RuntimeSettings(llm_thinking_level="turbo", _env_file=None)
+    with pytest.raises(ValidationError):
+        RuntimeSettings(llm_timeout_s=0.0, _env_file=None)
+    with pytest.raises(ValidationError):
+        RuntimeSettings(llm_max_retries=-1, _env_file=None)
+    with pytest.raises(ValidationError):
+        RuntimeSettings(llm_max_retries=11, _env_file=None)
 
 
 def test_runtime_settings_gemini_requires_real_api_key():

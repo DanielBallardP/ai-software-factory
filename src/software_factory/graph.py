@@ -11,6 +11,7 @@ from typing import Any
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import interrupt
@@ -38,6 +39,24 @@ from software_factory.sandbox import CommandRunner, SandboxError, WorktreeManage
 from software_factory.state import FactoryState, GateReport, IssueInput, SpecDocument
 
 _MAX_COMMIT_SUBJECT_LEN = 72
+
+ALLOWED_MSGPACK_MODULES: tuple[tuple[str, str], ...] = (
+    ("software_factory.state", "IssueInput"),
+    ("software_factory.state", "SpecDocument"),
+    ("software_factory.state", "CommandResult"),
+    ("software_factory.state", "GateReport"),
+    ("software_factory.state", "PullRequestResult"),
+)
+
+
+def build_checkpoint_serializer() -> JsonPlusSerializer:
+    """Return a serializer explicitly allow-listing FactoryState Pydantic models."""
+    return JsonPlusSerializer(allowed_msgpack_modules=ALLOWED_MSGPACK_MODULES)
+
+
+def build_memory_checkpointer() -> InMemorySaver:
+    """Return an InMemorySaver configured with FactoryState's explicit allow-list."""
+    return InMemorySaver(serde=build_checkpoint_serializer())
 
 
 @dataclass(slots=True)
@@ -126,7 +145,7 @@ def build_factory_graph(
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Compile the Slice 1 LangGraph workflow with a pluggable checkpointer."""
     active_checkpointer: BaseCheckpointSaver[Any] = (
-        checkpointer if checkpointer is not None else InMemorySaver()
+        checkpointer if checkpointer is not None else build_memory_checkpointer()
     )
 
     # --- Nodes ---

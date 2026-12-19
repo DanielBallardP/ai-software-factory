@@ -4,6 +4,20 @@ Autonomous multi-agent SDLC harness (LangGraph + Docker) turning GitHub issues i
 
 ## Buildout Progress
 
-- **Slice 1 (In Progress):** Authorized Intake → Spec-Writer → Git Worktree + Docker Sandbox Builder → Hard Deterministic Gate → Draft PR
-- **Slice 2 (Planned):** Parallel Specialist Reviewers (Security, Code Quality, conditional Playwright UI/UX) + Review Synthesizer + Bounded Rework + Cost Tracing
-- **Slice 3 (Planned):** Fail-Closed Risk Policy + Approver Agent + LangGraph `interrupt()` HITL Gateway + GitHub Auto-Merge
+- **Slice 1 (Done):** Authorized Intake → Spec-Writer (+ LangGraph `interrupt()` Sign-Off) → Git Worktree + Docker Sandbox Builder → Hard Deterministic Gate (bounded rework) → Draft PR / Escalation + `factory` CLI (`run`, `doctor`)
+- **Slice 2 (Next):** Parallel Specialist Reviewers (Security, Code Quality, conditional Playwright UI/UX) + Review Synthesizer + Bounded Rework + Per-Issue Cost Tracing
+- **Slice 3 (Planned):** Fail-Closed Risk Policy + Approver Agent + SQLite Checkpointer HITL Gateway + GitHub Auto-Merge
+
+## Quick Start (Slice 1)
+
+```powershell
+# 1. Build the offline sandbox image matching the target repository
+docker build -f docker/sandbox.Dockerfile -t asf-project-assistant-sandbox:latest .
+
+# 2. Configure .env from env.example and verify prerequisites
+uv run factory doctor
+
+# 3. Dry-run on an authorized issue (skips git push & PR creation)
+uv run factory run --issue 1 --dry-run
+```
+

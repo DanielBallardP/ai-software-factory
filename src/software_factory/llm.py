@@ -16,15 +16,18 @@ def build_chat_model(
     settings: RuntimeSettings,
     *,
     temperature: float = 0.0,
-    timeout_s: float = 60.0,
-    max_retries: int = 2,
+    timeout_s: float | None = None,
+    max_retries: int | None = None,
 ) -> BaseChatModel:
     """Build a configured chat model for the selected RuntimeSettings provider."""
+    effective_timeout = settings.llm_timeout_s if timeout_s is None else timeout_s
+    effective_retries = settings.llm_max_retries if max_retries is None else max_retries
+
     if temperature < 0.0:
         raise ValueError("temperature must be non-negative")
-    if timeout_s <= 0.0:
+    if effective_timeout <= 0.0:
         raise ValueError("timeout_s must be positive")
-    if max_retries < 0:
+    if effective_retries < 0:
         raise ValueError("max_retries must be non-negative")
 
     model_name = settings.llm_model.strip()
@@ -43,8 +46,8 @@ def build_chat_model(
             base_url=base_url,
             api_key=SecretStr(settings.llm_api_key),
             temperature=temperature,
-            timeout=timeout_s,
-            max_retries=max_retries,
+            timeout=effective_timeout,
+            max_retries=effective_retries,
         )
 
     if settings.llm_provider == "gemini":
@@ -52,8 +55,9 @@ def build_chat_model(
             model=model_name,
             google_api_key=SecretStr(settings.llm_api_key),
             temperature=temperature,
-            timeout=timeout_s,
-            max_retries=max_retries,
+            timeout=effective_timeout,
+            max_retries=effective_retries,
+            reasoning_effort=settings.llm_thinking_level,
         )
 
     raise ValueError(

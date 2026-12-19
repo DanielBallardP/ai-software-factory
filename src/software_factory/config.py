@@ -148,9 +148,23 @@ class RuntimeSettings(BaseSettings):
     llm_api_key: str = "not-needed"
     llm_model: str = "google/gemma-4-12b-qat"
 
+    llm_timeout_s: float = Field(default=180.0, gt=0.0)
+    llm_max_retries: int = Field(default=4, ge=0, le=10)
+    llm_thinking_level: Literal["minimal", "low", "medium", "high", "xhigh"] | None = (
+        None
+    )
+
     github_token: str = ""
     workspace_dir: Path = Path(".factory")
     config_path: Path = Path("configs/project-assistant.yaml")
+
+    @field_validator("llm_thinking_level", mode="before")
+    @classmethod
+    def normalize_thinking_level(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or None
+        return value
 
     @model_validator(mode="after")
     def validate_provider_credentials(self) -> "RuntimeSettings":

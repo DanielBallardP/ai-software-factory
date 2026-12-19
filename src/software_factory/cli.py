@@ -7,13 +7,16 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import ValidationError
 
 from software_factory.config import RuntimeSettings, load_repo_policy
 from software_factory.github_client import RestGitHubClient
-from software_factory.graph import FactoryDependencies, build_factory_graph
+from software_factory.graph import (
+    FactoryDependencies,
+    build_factory_graph,
+    build_memory_checkpointer,
+)
 from software_factory.llm import build_chat_model
 from software_factory.sandbox import (
     DockerCommandRunner,
@@ -183,7 +186,7 @@ def _run_command(
             base_ref=f"origin/{policy.default_branch}",
             dry_run=args.dry_run,
         )
-        graph = build_factory_graph(deps, checkpointer=InMemorySaver())
+        graph = build_factory_graph(deps, checkpointer=build_memory_checkpointer())
         thread_config = {"configurable": {"thread_id": f"issue-{args.issue}"}}
 
         initial = graph.invoke({"issue_number": args.issue}, config=thread_config)
