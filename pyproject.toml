@@ -9,6 +9,7 @@ dependencies = [
     "langchain-google-genai>=4.0.0",
     "langchain-openai>=1.0.0",
     "langgraph>=1.0.0",
+    "playwright>=1.66.1",
     "pydantic>=2.10.0",
     "pydantic-settings>=2.10.0",
     "pyyaml>=6.0.3",
