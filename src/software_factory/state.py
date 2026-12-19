@@ -125,6 +125,152 @@ class PullRequestResult(BaseModel):
     draft: bool = True
 
 
+ReviewerKind = Literal["security", "code_quality", "ui_ux"]
+FindingSeverity = Literal["blocking", "non_blocking"]
+
+
+class ReviewFinding(BaseModel):
+    """Single actionable finding emitted by a Stage 4 specialist reviewer."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    reviewer: ReviewerKind
+    severity: FindingSeverity
+    file: str | None = None
+    line: int | None = Field(default=None, ge=1)
+    title: str = Field(min_length=1)
+    explanation: str = Field(min_length=1)
+    suggested_fix: str = Field(min_length=1)
+
+
+class ReviewerOutput(BaseModel):
+    """Structured verdict from one Stage 4 specialist reviewer."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    reviewer: ReviewerKind
+    summary: str = Field(min_length=1)
+    findings: list[ReviewFinding] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_finding_ownership(self) -> "ReviewerOutput":
+        for finding in self.findings:
+            if finding.reviewer != self.reviewer:
+                raise ValueError(
+                    f"Finding reviewer {finding.reviewer!r} does not match "
+                    f"ReviewerOutput reviewer {self.reviewer!r}."
+                )
+        return self
+
+
+class SynthesizedReview(BaseModel):
+    """Deduplicated Stage 4 verdict consolidating all specialist reviewers."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    summary: str = Field(min_length=1)
+    blocking_findings: list[ReviewFinding] = Field(default_factory=list)
+    non_blocking_findings: list[ReviewFinding] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_severity_buckets(self) -> "SynthesizedReview":
+        for finding in self.blocking_findings:
+            if finding.severity != "blocking":
+                raise ValueError(
+                    "blocking_findings may only contain severity='blocking' items."
+                )
+        for finding in self.non_blocking_findings:
+            if finding.severity != "non_blocking":
+                raise ValueError(
+                    "non_blocking_findings may only contain "
+                    "severity='non_blocking' items."
+                )
+        return self
+
+    @property
+    def has_blocking(self) -> bool:
+        return bool(self.blocking_findings)
+
+    def rework_feedback(self) -> str:
+        """Render blocking findings as a focused fix checklist for Builder rework."""
+        if not self.blocking_findings:
+            return ""
+
+        sections = [f"### Review Summary\n{self.summary}"]
+        for idx, finding in enumerate(self.blocking_findings, start=1):
+            location = finding.file or "(general)"
+            if finding.file and finding.line is not None:
+                location = f"{finding.file}:{finding.line}"
+            sections.append(
+                f"{idx}. **[{finding.reviewer.upper()}] {finding.title}** "
+                f"(`{location}`)\n"
+                f"   - **Issue:** {finding.explanation}\n"
+                f"   - **Suggested fix:** {finding.suggested_fix}"
+            )
+        return "\n\n".join(sections)
+
+
+class VisualScreenshot(BaseModel):
+    """One captured viewport screenshot from the Stage 4c Playwright probe."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    viewport: Literal["desktop", "mobile"]
+    url: str = Field(min_length=1)
+    width: int = Field(ge=1)
+    height: int = Field(ge=1)
+    image_base64: str = Field(min_length=1)
+
+
+class VisualProbeReport(BaseModel):
+    """Artifacts collected by Stage 4c Playwright probe for multimodal UI review."""
+
+    screenshots: list[VisualScreenshot] = Field(default_factory=list)
+    console_errors: list[str] = Field(default_factory=list)
+    network_errors: list[str] = Field(default_factory=list)
+    probe_error: str | None = None
+
+    @property
+    def has_errors(self) -> bool:
+        return bool(self.probe_error or self.console_errors or self.network_errors)
+
+
+class StageUsage(BaseModel):
+    """Token, latency, and estimated USD cost for one LLM stage invocation."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    stage: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    latency_s: float = Field(default=0.0, ge=0.0)
+    cost_usd: float = Field(default=0.0, ge=0.0)
+    cost_estimated: bool = False
+
+
+class RunCostReport(BaseModel):
+    """Cumulative per-issue LLMOps usage and cost ledger."""
+
+    entries: list[StageUsage] = Field(default_factory=list)
+
+    @property
+    def total_input_tokens(self) -> int:
+        return sum(entry.input_tokens for entry in self.entries)
+
+    @property
+    def total_output_tokens(self) -> int:
+        return sum(entry.output_tokens for entry in self.entries)
+
+    @property
+    def total_latency_s(self) -> float:
+        return round(sum(entry.latency_s for entry in self.entries), 3)
+
+    @property
+    def total_cost_usd(self) -> float:
+        return round(sum(entry.cost_usd for entry in self.entries), 6)
+
+
 class FactoryState(TypedDict, total=False):
     """The LangGraph graph state"""
 
@@ -137,6 +283,12 @@ class FactoryState(TypedDict, total=False):
     diff: str
     builder_notes: str
     gate_report: GateReport
+    visual_probe: VisualProbeReport | None
+    security_review: ReviewerOutput | None
+    code_quality_review: ReviewerOutput | None
+    ui_ux_review: ReviewerOutput | None
+    synthesized_review: SynthesizedReview | None
+    cost_report: RunCostReport
     rework_iteration: int
     pr: PullRequestResult
     status: Literal[
@@ -144,6 +296,8 @@ class FactoryState(TypedDict, total=False):
         "needs_clarification",
         "building",
         "gate_failed",
+        "reviewing",
+        "review_failed",
         "pr_opened",
         "escalated",
         "rejected",

@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from software_factory.config import (
     RepoPolicyConfig,
     RuntimeSettings,
+    UIReviewPolicy,
     load_repo_policy,
 )
 
@@ -23,6 +24,10 @@ def test_loads_project_assistant_policy():
     assert policy.intake.trigger_label == "ai-factory"
     assert policy.intake.allowed_actors == ["DanielBallardP"]
     assert policy.sandbox.network_disabled is True
+    assert policy.ui_review is not None
+    assert policy.ui_review.watch_paths == ["src/project_assistant/static/**"]
+    assert policy.ui_review.urls == ["http://127.0.0.1:8000/"]
+    assert policy.ui_review.startup_timeout_s == 30
     assert "src/project_assistant/auth.py" in policy.risk_policy.high_risk_paths
 
 
@@ -124,3 +129,69 @@ def test_runtime_settings_gemini_requires_real_api_key():
     )
     assert settings.llm_provider == "gemini"
     assert settings.llm_api_key == "AIza-test-key"
+
+
+def test_ui_review_policy_allows_loopback_and_omission_on_repo_policy():
+    policy = UIReviewPolicy(
+        watch_paths=["  src/static/**  "],
+        start_cmd="  uv run uvicorn app:app --port 8000  ",
+        urls=["http://127.0.0.1:8000/", "http://localhost:3000/chat"],
+    )
+    assert policy.watch_paths == ["src/static/**"]
+    assert policy.start_cmd == "uv run uvicorn app:app --port 8000"
+    assert len(policy.urls) == 2
+
+    backend_only = RepoPolicyConfig.model_validate(
+        {
+            "repo": "DanielBallardP/project-assistant",
+            "intake": {
+                "trigger_label": "ai-factory",
+                "allowed_actors": ["DanielBallardP"],
+            },
+            "sandbox": {"image": "asf-sandbox:latest"},
+            "deterministic_gate": {"commands": ["uv run pytest"]},
+        }
+    )
+    assert backend_only.ui_review is None
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://evil.example.com/",
+        "http://169.254.169.254/latest/meta-data/",
+        "ftp://localhost:8000/",
+        "file:///etc/passwd",
+    ],
+)
+def test_ui_review_policy_blocks_non_loopback_ssrf_urls(bad_url: str):
+    with pytest.raises(ValidationError, match="localhost/127.0.0.1"):
+        UIReviewPolicy(
+            watch_paths=["static/**"],
+            start_cmd="uv run uvicorn app:app",
+            urls=[bad_url],
+        )
+
+
+def test_ui_review_policy_rejects_blank_fields_and_unknown_keys():
+    with pytest.raises(ValidationError, match="watch_paths"):
+        UIReviewPolicy(
+            watch_paths=["   "],
+            start_cmd="uv run uvicorn app:app",
+            urls=["http://127.0.0.1:8000/"],
+        )
+    with pytest.raises(ValidationError, match="start_cmd"):
+        UIReviewPolicy(
+            watch_paths=["static/**"],
+            start_cmd="   ",
+            urls=["http://127.0.0.1:8000/"],
+        )
+    with pytest.raises(ValidationError):
+        UIReviewPolicy.model_validate(
+            {
+                "watch_paths": ["static/**"],
+                "start_cmd": "uv run uvicorn app:app",
+                "urls": ["http://127.0.0.1:8000/"],
+                "unknown_key": True,
+            }
+        )
