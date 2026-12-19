@@ -9,12 +9,14 @@ import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_ALLOWED_UI_HOSTS = frozenset({"127.0.0.1", "localhost"})
 
 
 class IntakePolicy(BaseModel):
@@ -78,6 +80,50 @@ class DeterministicGatePolicy(BaseModel):
         return cleaned
 
 
+class UIReviewPolicy(BaseModel):
+    """Declarative config for Stage 4c conditional Playwright UI/UX review."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    watch_paths: list[str] = Field(min_length=1)
+    start_cmd: str = Field(min_length=1)
+    urls: list[str] = Field(min_length=1)
+    startup_timeout_s: int = Field(default=30, ge=5, le=180)
+
+    @field_validator("watch_paths")
+    @classmethod
+    def validate_watch_paths(cls, paths: list[str]) -> list[str]:
+        cleaned = [p.strip() for p in paths if p.strip()]
+        if not cleaned:
+            raise ValueError("ui_review.watch_paths must not be empty")
+        return cleaned
+
+    @field_validator("start_cmd")
+    @classmethod
+    def validate_start_cmd(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("ui_review.start_cmd must not be blank")
+        return cleaned
+
+    @field_validator("urls")
+    @classmethod
+    def validate_local_urls(cls, urls: list[str]) -> list[str]:
+        """Enforce loopback-only URLs to prevent SSRF during visual probing."""
+        cleaned = [u.strip() for u in urls if u.strip()]
+        if not cleaned:
+            raise ValueError("ui_review.urls must not be empty")
+        for url in cleaned:
+            parsed = urlparse(url)
+            if parsed.scheme not in {"http", "https"} or (
+                parsed.hostname not in _ALLOWED_UI_HOSTS
+            ):
+                raise ValueError(
+                    f"ui_review.urls must target localhost/127.0.0.1, got {url!r}"
+                )
+        return cleaned
+
+
 class RiskPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -101,6 +147,7 @@ class RepoPolicyConfig(BaseModel):
     budgets: BudgetPolicy = Field(default_factory=BudgetPolicy)
     sandbox: SandboxPolicy
     deterministic_gate: DeterministicGatePolicy
+    ui_review: UIReviewPolicy | None = None
     risk_policy: RiskPolicy = Field(default_factory=RiskPolicy)
 
     @field_validator("repo")

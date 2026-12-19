@@ -31,6 +31,14 @@ deterministic_gate:
   enable_gitleaks: true
   enable_bandit: true
 
+ui_review:
+  watch_paths:
+    - "src/project_assistant/static/**"
+  start_cmd: "uv run uvicorn project_assistant.main:app --host 127.0.0.1 --port 8000"
+  urls:
+    - "http://127.0.0.1:8000/"
+  startup_timeout_s: 30
+
 risk_policy:
   # Enforced in Slice 3 (fail-closed: LLM Approver can only escalate, never downgrade).
   max_low_risk_files: 5

@@ -6,7 +6,14 @@ from software_factory.state import (
     GateReport,
     IssueInput,
     PullRequestResult,
+    ReviewerOutput,
+    ReviewFinding,
+    RunCostReport,
     SpecDocument,
+    StageUsage,
+    SynthesizedReview,
+    VisualProbeReport,
+    VisualScreenshot,
 )
 
 
@@ -246,3 +253,123 @@ def test_spec_document_strips_and_drops_blank_list_entries() -> None:
     )
     assert ready.technical_plan == ["Step 1"]
     assert ready.acceptance_criteria == ["Passes tests"]
+
+
+# --- Slice 2 Stage 4 & Observability contracts ---
+
+
+def _sample_finding(
+    *,
+    reviewer: str = "security",
+    severity: str = "blocking",
+    file: str | None = "src/auth.py",
+    line: int | None = 42,
+) -> ReviewFinding:
+    return ReviewFinding(
+        reviewer=reviewer,  # type: ignore[arg-type]
+        severity=severity,  # type: ignore[arg-type]
+        file=file,
+        line=line,
+        title="Missing auth check",
+        explanation="Endpoint skips bearer token verification.",
+        suggested_fix="Add Depends(require_auth) to the route handler.",
+    )
+
+
+def test_reviewer_output_enforces_finding_ownership() -> None:
+    valid = ReviewerOutput(
+        reviewer="security",
+        summary="Found 1 blocking security issue.",
+        findings=[_sample_finding(reviewer="security")],
+    )
+    assert len(valid.findings) == 1
+
+    with pytest.raises(ValidationError, match="does not match"):
+        ReviewerOutput(
+            reviewer="security",
+            summary="Mismatched owner",
+            findings=[_sample_finding(reviewer="code_quality")],
+        )
+
+
+def test_synthesized_review_enforces_severity_buckets_and_formats_feedback() -> None:
+    blocking = _sample_finding(reviewer="security", severity="blocking")
+    general_blocking = _sample_finding(
+        reviewer="ui_ux", severity="blocking", file=None, line=None
+    )
+    nit = _sample_finding(reviewer="code_quality", severity="non_blocking")
+
+    clean = SynthesizedReview(
+        summary="All checks look good.",
+        blocking_findings=[],
+        non_blocking_findings=[nit],
+    )
+    assert clean.has_blocking is False
+    assert clean.rework_feedback() == ""
+
+    with_blockers = SynthesizedReview(
+        summary="Two blocking issues require rework.",
+        blocking_findings=[blocking, general_blocking],
+        non_blocking_findings=[nit],
+    )
+    assert with_blockers.has_blocking is True
+    feedback = with_blockers.rework_feedback()
+    assert "### Review Summary" in feedback
+    assert "[SECURITY] Missing auth check" in feedback
+    assert "`src/auth.py:42`" in feedback
+    assert "[UI_UX] Missing auth check" in feedback
+    assert "`(general)`" in feedback
+
+    with pytest.raises(ValidationError, match="blocking_findings"):
+        SynthesizedReview(summary="Bad bucket", blocking_findings=[nit])
+
+    with pytest.raises(ValidationError, match="non_blocking_findings"):
+        SynthesizedReview(summary="Bad bucket", non_blocking_findings=[blocking])
+
+
+def test_visual_probe_report_and_cost_report_aggregation_and_round_trip() -> None:
+    shot = VisualScreenshot(
+        viewport="desktop",
+        url="http://127.0.0.1:8000/",
+        width=1280,
+        height=800,
+        image_base64="iVBORw0KGgo=",
+    )
+    clean_probe = VisualProbeReport(screenshots=[shot])
+    assert clean_probe.has_errors is False
+
+    err_probe = VisualProbeReport(
+        screenshots=[shot],
+        console_errors=["Uncaught TypeError: x is undefined"],
+    )
+    assert err_probe.has_errors is True
+    assert VisualProbeReport.model_validate_json(err_probe.model_dump_json()) == (
+        err_probe
+    )
+
+    cost = RunCostReport(
+        entries=[
+            StageUsage(
+                stage="spec_writer",
+                model="gemini-3.5-flash",
+                input_tokens=1000,
+                output_tokens=400,
+                latency_s=2.125,
+                cost_usd=0.0012,
+            ),
+            StageUsage(
+                stage="builder",
+                model="gemini-3.5-flash",
+                input_tokens=3000,
+                output_tokens=1200,
+                latency_s=5.5,
+                cost_usd=0.0038,
+                cost_estimated=True,
+            ),
+        ]
+    )
+    assert cost.total_input_tokens == 4000
+    assert cost.total_output_tokens == 1600
+    assert cost.total_latency_s == 7.625
+    assert cost.total_cost_usd == 0.005
+    assert RunCostReport.model_validate_json(cost.model_dump_json()) == cost
