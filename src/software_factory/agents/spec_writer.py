@@ -19,7 +19,8 @@ from langchain_core.messages import (
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, ValidationError
 
-from software_factory.state import IssueInput, SpecDocument
+from software_factory.observability import StageMeter
+from software_factory.state import IssueInput, SpecDocument, StageUsage
 from software_factory.tools import build_readonly_tools
 
 _DEFAULT_MAX_STEPS = 12
@@ -173,20 +174,36 @@ def _extract_structured_spec(
     messages: list[BaseMessage],
     *,
     max_parse_retries: int,
+    meter: StageMeter | None = None,
 ) -> SpecDocument:
     """Request a validated SpecDocument with bounded self-correction retries."""
-    structured_model = model.with_structured_output(SpecDocument)
-    last_error: Exception | None = None
+    try:
+        structured_model = model.with_structured_output(SpecDocument, include_raw=True)
+    except TypeError:
+        structured_model = model.with_structured_output(SpecDocument)
 
+    last_error: Exception | None = None
     for attempt in range(max_parse_retries + 1):
         try:
             raw = structured_model.invoke(messages)
-            if isinstance(raw, SpecDocument):
-                return raw
-            if isinstance(raw, dict):
-                return SpecDocument.model_validate(raw)
+            candidate: Any = raw
+            if (
+                isinstance(raw, dict)
+                and "raw" in raw
+                and ("parsed" in raw or "parsing_error" in raw)
+            ):
+                if meter is not None:
+                    meter.record_message(raw["raw"])
+                if raw.get("parsing_error") is not None:
+                    raise ValueError(str(raw["parsing_error"]))
+                candidate = raw.get("parsed")
+
+            if isinstance(candidate, SpecDocument):
+                return candidate
+            if isinstance(candidate, dict):
+                return SpecDocument.model_validate(candidate)
             raise TypeError(
-                f"Structured output returned unexpected type {type(raw).__name__}"
+                f"Structured output returned unexpected type {type(candidate).__name__}"
             )
         except (ValidationError, ValueError, TypeError) as exc:
             last_error = exc
@@ -218,6 +235,8 @@ def run_spec_writer(
     issue: IssueInput,
     repo_root: Path,
     model: SpecChatModel,
+    model_name: str = "unknown",
+    usage_out: list[StageUsage] | None = None,
     max_steps: int = _DEFAULT_MAX_STEPS,
     max_parse_retries: int = _DEFAULT_MAX_PARSE_RETRIES,
 ) -> SpecDocument:
@@ -227,6 +246,7 @@ def run_spec_writer(
     if max_parse_retries < 0:
         raise ValueError("max_parse_retries must be non-negative")
 
+    meter = StageMeter(stage="spec_writer", model=model_name)
     tools = build_readonly_tools(repo_root)
     tools_by_name = {tool_obj.name: tool_obj for tool_obj in tools}
     tool_model = model.bind_tools(tools)
@@ -250,6 +270,7 @@ def run_spec_writer(
                 f"Expected AIMessage from model, got {type(response).__name__}"
             )
 
+        meter.record_message(response)
         messages.append(response)
         if not response.tool_calls:
             exhausted = False
@@ -269,11 +290,15 @@ def run_spec_writer(
             content=_BUDGET_EXHAUSTED_PROMPT if exhausted else _FINALIZE_PROMPT
         )
     )
-    return _extract_structured_spec(
+    spec = _extract_structured_spec(
         model,
         messages,
         max_parse_retries=max_parse_retries,
+        meter=meter,
     )
+    if usage_out is not None:
+        usage_out.append(meter.finish())
+    return spec
 
 
 def format_clarification_comment(issue: IssueInput, spec: SpecDocument) -> str:

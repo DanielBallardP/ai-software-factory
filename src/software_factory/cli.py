@@ -18,11 +18,13 @@ from software_factory.graph import (
     build_memory_checkpointer,
 )
 from software_factory.llm import build_chat_model
+from software_factory.observability import append_run_audit_log
 from software_factory.sandbox import (
     DockerCommandRunner,
     SandboxError,
     WorktreeManager,
 )
+from software_factory.visual_probe import DockerPlaywrightProbe
 
 InputFn = Callable[[str], str]
 OutputFn = Callable[[str], None]
@@ -163,6 +165,7 @@ def _run_command(
 
     worktree_manager = WorktreeManager(base_repo_path, worktrees_dir)
     command_runner = DockerCommandRunner(policy.sandbox)
+    visual_probe = DockerPlaywrightProbe(policy.sandbox)
 
     output_fn(
         f"Starting AI Software Factory for {policy.repo}#{args.issue} "
@@ -182,6 +185,9 @@ def _run_command(
             command_runner=command_runner,
             spec_model=model,
             builder_model=model,
+            review_model=model,
+            visual_probe=visual_probe,
+            model_name=settings.llm_model,
             github_token=settings.github_token,
             base_ref=f"origin/{policy.default_branch}",
             dry_run=args.dry_run,
@@ -203,6 +209,26 @@ def _run_command(
     pr = final_state.get("pr")
     error = final_state.get("error")
     worktree_str = final_state.get("worktree_path")
+
+    cost_report = final_state.get("cost_report")
+    if cost_report is not None and cost_report.entries:
+        output_fn(
+            f"LLM usage: {cost_report.total_input_tokens:,} in / "
+            f"{cost_report.total_output_tokens:,} out tokens, "
+            f"{cost_report.total_latency_s:.1f}s, "
+            f"${cost_report.total_cost_usd:.4f}"
+        )
+    try:
+        append_run_audit_log(
+            workspace_root / "factory_runs.jsonl",
+            repo=policy.repo,
+            issue_number=args.issue,
+            status=status,
+            rework_iterations=final_state.get("rework_iteration", 0),
+            cost_report=cost_report,
+        )
+    except OSError as exc:
+        output_fn(f"Warning: Failed to write audit log: {exc}")
 
     if status == "pr_opened":
         if args.dry_run:

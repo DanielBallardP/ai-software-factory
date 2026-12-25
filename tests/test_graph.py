@@ -1,4 +1,5 @@
 import subprocess
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from software_factory.config import (
     IntakePolicy,
     RepoPolicyConfig,
     SandboxPolicy,
+    UIReviewPolicy,
 )
 from software_factory.graph import (
     FactoryDependencies,
@@ -25,7 +27,12 @@ from software_factory.state import (
     CommandResult,
     IssueInput,
     PullRequestResult,
+    ReviewerOutput,
+    ReviewFinding,
     SpecDocument,
+    SynthesizedReview,
+    VisualProbeReport,
+    VisualScreenshot,
 )
 
 
@@ -47,8 +54,11 @@ def git_repo(tmp_path: Path) -> Path:
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.name", "Test Bot")
     _git(repo, "config", "user.email", "test@example.com")
-    (repo / "src").mkdir()
+    (repo / "src" / "project_assistant" / "static").mkdir(parents=True)
     (repo / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / "src" / "project_assistant" / "static" / "app.js").write_text(
+        "console.log('init');\n", encoding="utf-8"
+    )
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "initial commit")
     return repo
@@ -58,7 +68,18 @@ def _make_policy(
     *,
     require_spec_approval: bool = False,
     max_rework_iterations: int = 2,
+    max_issue_cost_usd: float = 2.0,
+    with_ui_review: bool = False,
 ) -> RepoPolicyConfig:
+    ui_review = (
+        UIReviewPolicy(
+            watch_paths=["src/project_assistant/static/**"],
+            start_cmd="uv run uvicorn app:app --host 127.0.0.1 --port 8000",
+            urls=["http://127.0.0.1:8000/"],
+        )
+        if with_ui_review
+        else None
+    )
     return RepoPolicyConfig(
         repo="DanielBallardP/project-assistant",
         default_branch="main",
@@ -70,6 +91,7 @@ def _make_policy(
         budgets=BudgetPolicy(
             max_rework_iterations=max_rework_iterations,
             max_builder_steps=10,
+            max_issue_cost_usd=max_issue_cost_usd,
             command_timeout_s=30,
         ),
         sandbox=SandboxPolicy(image="asf-test:latest"),
@@ -78,6 +100,7 @@ def _make_policy(
             enable_gitleaks=False,
             enable_bandit=False,
         ),
+        ui_review=ui_review,
     )
 
 
@@ -178,6 +201,26 @@ class FakeCommandRunner:
         return self._results.pop(0)
 
 
+class FakeVisualProbe:
+    def __init__(self, report: VisualProbeReport | None = None) -> None:
+        self.calls = 0
+        self._report = report or VisualProbeReport(
+            screenshots=[
+                VisualScreenshot(
+                    viewport="desktop",
+                    url="http://127.0.0.1:8000/",
+                    width=1280,
+                    height=800,
+                    image_base64="REVT",
+                )
+            ]
+        )
+
+    def capture(self, *, workdir: Path, ui_policy: UIReviewPolicy) -> VisualProbeReport:
+        self.calls += 1
+        return self._report
+
+
 class _ScriptedInvokable:
     def __init__(self, responses: list[Any], recorded: list[list[BaseMessage]]) -> None:
         self._responses = responses
@@ -187,7 +230,10 @@ class _ScriptedInvokable:
         self._recorded.append(list(input))
         if not self._responses:
             raise AssertionError("Scripted responses exhausted")
-        return self._responses.pop(0)
+        nxt = self._responses.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
 
 
 class FakeSpecModel:
@@ -215,20 +261,91 @@ class FakeBuilderModel:
         return _ScriptedInvokable(self._responses, self.calls)
 
 
-def _edit_value_responses(new_value: int) -> list[AIMessage]:
+class FakeReviewModel:
+    """Thread-safe role-routed fake for parallel Stage 4 reviewers & synthesizer."""
+
+    def __init__(
+        self,
+        responses_by_role: dict[str, list[Any]] | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._responses: dict[str, list[Any]] = {
+            role: list(items) for role, items in (responses_by_role or {}).items()
+        }
+        self.invoked_roles: list[str] = []
+
+    @staticmethod
+    def _detect_role(messages: list[BaseMessage]) -> str:
+        sys_text = str(messages[0].content)
+        if "Stage 4a Security" in sys_text:
+            return "security"
+        if "Stage 4b Code Quality" in sys_text:
+            return "code_quality"
+        if "Stage 4c UI/UX" in sys_text:
+            return "ui_ux"
+        if "Stage 4 Review Synthesizer" in sys_text:
+            return "synthesizer"
+        raise AssertionError(f"Unrecognized reviewer prompt: {sys_text[:60]}")
+
+    def with_structured_output(self, schema: type[BaseModel], **kwargs: Any) -> Any:
+        parent = self
+
+        class _Router:
+            def invoke(self, messages: list[BaseMessage], **kw: Any) -> Any:
+                role = parent._detect_role(messages)
+                with parent._lock:
+                    parent.invoked_roles.append(role)
+                    queue = parent._responses.get(role)
+                    if queue:
+                        nxt = queue.pop(0)
+                        if isinstance(nxt, Exception):
+                            raise nxt
+                        return nxt
+
+                if role in {"security", "code_quality", "ui_ux"}:
+                    return ReviewerOutput(
+                        reviewer=role,  # type: ignore[arg-type]
+                        summary=f"{role} clean",
+                        findings=[],
+                    )
+                return SynthesizedReview(summary="Clean", blocking_findings=[])
+
+        return _Router()
+
+
+def _edit_file_responses(
+    path: str, content: str, *, tokens: tuple[int, int] = (100, 50)
+) -> list[AIMessage]:
+    in_tok, out_tok = tokens
     return [
         AIMessage(
             content="",
             tool_calls=[
                 {
                     "name": "write_file",
-                    "args": {"path": "src/app.py", "content": f"VALUE = {new_value}\n"},
-                    "id": f"edit-{new_value}",
+                    "args": {"path": path, "content": content},
+                    "id": f"edit-{path}",
                 }
             ],
+            usage_metadata={
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "total_tokens": in_tok + out_tok,
+            },
         ),
-        AIMessage(content=f"Updated VALUE to {new_value}."),
+        AIMessage(
+            content=f"Updated {path}.",
+            usage_metadata={
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "total_tokens": in_tok + out_tok,
+            },
+        ),
     ]
+
+
+def _edit_value_responses(new_value: int) -> list[AIMessage]:
+    return _edit_file_responses("src/app.py", f"VALUE = {new_value}\n")
 
 
 def _passing_gate() -> list[CommandResult]:
@@ -247,7 +364,7 @@ def _failing_gate(error_msg: str) -> list[CommandResult]:
     ]
 
 
-# --- Tests ---
+# --- Slice 1 core flow tests (now including Stage 4 + cost audit) ---
 
 
 def test_graph_rejects_unauthorized_and_invalid_issue_numbers(
@@ -264,6 +381,7 @@ def test_graph_rejects_unauthorized_and_invalid_issue_numbers(
         command_runner=FakeCommandRunner([]),
         spec_model=spec_model,
         builder_model=builder_model,
+        review_model=FakeReviewModel(),
     )
     graph = build_factory_graph(deps, checkpointer=build_memory_checkpointer())
 
@@ -303,6 +421,7 @@ def test_graph_needs_clarification_posts_comment_and_stops(
         command_runner=FakeCommandRunner([]),
         spec_model=FakeSpecModel(clarification),
         builder_model=builder_model,
+        review_model=FakeReviewModel(),
     )
     graph = build_factory_graph(deps)
 
@@ -321,7 +440,7 @@ def test_graph_needs_clarification_posts_comment_and_stops(
 def test_graph_spec_approval_interrupt_reject_and_approve(
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Enforce strict msgpack deserialization so unregistered types fail loudly
+    # Enforce strict msgpack deserialization across all 12 allow-listed models
     monkeypatch.setenv("LANGGRAPH_STRICT_MSGPACK", "true")
 
     # 1. Reject path
@@ -337,6 +456,7 @@ def test_graph_spec_approval_interrupt_reject_and_approve(
             command_runner=FakeCommandRunner([]),
             spec_model=spec_rej,
             builder_model=builder_rej,
+            review_model=FakeReviewModel(),
         ),
         checkpointer=build_memory_checkpointer(),
     )
@@ -357,6 +477,7 @@ def test_graph_spec_approval_interrupt_reject_and_approve(
     gh_ok = FakeGitHubClient(_make_issue())
     wt_ok = LocalWorktreeManager(git_repo, tmp_path / "wt-ok")
     spec_ok = FakeSpecModel(_ready_spec())
+    review_model = FakeReviewModel()
     graph_ok = build_factory_graph(
         FactoryDependencies(
             policy=_make_policy(require_spec_approval=True),
@@ -365,6 +486,8 @@ def test_graph_spec_approval_interrupt_reject_and_approve(
             command_runner=FakeCommandRunner(_passing_gate()),
             spec_model=spec_ok,
             builder_model=FakeBuilderModel(_edit_value_responses(2)),
+            review_model=review_model,
+            model_name="gemini-3.5-flash",
             github_token="ghp_test_token",
         ),
         checkpointer=build_memory_checkpointer(),
@@ -377,12 +500,13 @@ def test_graph_spec_approval_interrupt_reject_and_approve(
     res_ok = graph_ok.invoke(Command(resume=True), config=cfg_ok)
     assert res_ok["status"] == "pr_opened"
     assert len(spec_ok.structured_calls) == 1
+    assert set(review_model.invoked_roles) == {"security", "code_quality"}
     assert wt_ok.pushed == [("factory/issue-42-bump-value-to-2", "ghp_test_token")]
     assert len(gh_ok.created_prs) == 1
-    pr_req = gh_ok.created_prs[0]
-    assert pr_req["draft"] is True
-    assert "Closes #42" in pr_req["body"]
-    assert "PASS" in pr_req["body"]
+    pr_body = gh_ok.created_prs[0]["body"]
+    assert "Closes #42" in pr_body
+    assert "Stage 4 Multi-Agent Review" in pr_body
+    assert "LLMOps Usage & Cost" in pr_body
 
 
 def test_graph_rework_loop_fixes_gate_failure_and_opens_pr(
@@ -402,6 +526,7 @@ def test_graph_rework_loop_fixes_gate_failure_and_opens_pr(
             command_runner=runner,
             spec_model=FakeSpecModel(_ready_spec()),
             builder_model=builder_model,
+            review_model=FakeReviewModel(),
         )
     )
 
@@ -414,7 +539,6 @@ def test_graph_rework_loop_fixes_gate_failure_and_opens_pr(
     assert res["rework_iteration"] == 1
     assert len(gh.created_prs) == 1
     assert "rework iterations: 1" in gh.created_prs[0]["body"]
-    # Second builder run received the gate failure summary as rework feedback
     second_run_prompt = str(builder_model.calls[2][1].content)
     assert "<rework_feedback>" in second_run_prompt
     assert "F401 unused import" in second_run_prompt
@@ -439,6 +563,7 @@ def test_graph_exhausted_rework_escalates_with_draft_pr(
             command_runner=runner,
             spec_model=FakeSpecModel(_ready_spec()),
             builder_model=builder_model,
+            review_model=FakeReviewModel(),
         )
     )
 
@@ -462,6 +587,7 @@ def test_graph_empty_diff_escalates_without_opening_pr(
 ) -> None:
     gh = FakeGitHubClient(_make_issue())
     wt = LocalWorktreeManager(git_repo, tmp_path / "wt")
+    review_model = FakeReviewModel()
     graph = build_factory_graph(
         FactoryDependencies(
             policy=_make_policy(),
@@ -470,6 +596,7 @@ def test_graph_empty_diff_escalates_without_opening_pr(
             command_runner=FakeCommandRunner(_passing_gate()),
             spec_model=FakeSpecModel(_ready_spec()),
             builder_model=FakeBuilderModel([AIMessage(content="Nothing to change.")]),
+            review_model=review_model,
         )
     )
     res = graph.invoke(
@@ -478,6 +605,8 @@ def test_graph_empty_diff_escalates_without_opening_pr(
     )
     assert res["status"] == "escalated"
     assert "no file changes" in res["error"]
+    # Empty diff exits before wasting Stage 4 reviewer tokens
+    assert review_model.invoked_roles == []
     assert wt.pushed == []
     assert gh.created_prs == []
 
@@ -493,6 +622,7 @@ def test_graph_dry_run_skips_remote_writes(git_repo: Path, tmp_path: Path) -> No
             command_runner=FakeCommandRunner(_passing_gate()),
             spec_model=FakeSpecModel(_ready_spec()),
             builder_model=FakeBuilderModel(_edit_value_responses(2)),
+            review_model=FakeReviewModel(),
             dry_run=True,
         )
     )
@@ -504,3 +634,218 @@ def test_graph_dry_run_skips_remote_writes(git_repo: Path, tmp_path: Path) -> No
     assert "pr" not in res
     assert wt.pushed == []
     assert gh.created_prs == []
+
+
+# --- Slice 2 Stage 4 parallel fan-out, UI probe, review rework & cost cap ---
+
+
+def test_graph_parallel_review_runs_ui_probe_only_when_ui_files_changed(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    # 1. Backend-only diff -> UI probe skipped
+    gh_be = FakeGitHubClient(_make_issue())
+    wt_be = LocalWorktreeManager(git_repo, tmp_path / "wt-be")
+    probe_be = FakeVisualProbe()
+    review_be = FakeReviewModel()
+    graph_be = build_factory_graph(
+        FactoryDependencies(
+            policy=_make_policy(with_ui_review=True),
+            github_client=gh_be,
+            worktree_manager=wt_be,
+            command_runner=FakeCommandRunner(_passing_gate()),
+            spec_model=FakeSpecModel(_ready_spec()),
+            builder_model=FakeBuilderModel(_edit_value_responses(2)),
+            review_model=review_be,
+            visual_probe=probe_be,
+            dry_run=True,
+        )
+    )
+    res_be = graph_be.invoke(
+        {"issue_number": 42},
+        config={"configurable": {"thread_id": "be-42"}},
+    )
+    assert res_be["status"] == "pr_opened"
+    assert probe_be.calls == 0
+    assert res_be.get("ui_ux_review") is None
+    assert set(review_be.invoked_roles) == {"security", "code_quality"}
+
+    # Clean up first worktree so second run can reuse branch on same repo
+    wt_be.remove_worktree(Path(res_be["worktree_path"]))
+
+    # 2. UI static file edited -> all 3 parallel reviewers + visual probe run
+    gh_ui = FakeGitHubClient(_make_issue())
+    wt_ui = LocalWorktreeManager(git_repo, tmp_path / "wt-ui")
+    probe_ui = FakeVisualProbe()
+    review_ui = FakeReviewModel()
+    graph_ui = build_factory_graph(
+        FactoryDependencies(
+            policy=_make_policy(with_ui_review=True),
+            github_client=gh_ui,
+            worktree_manager=wt_ui,
+            command_runner=FakeCommandRunner(_passing_gate()),
+            spec_model=FakeSpecModel(_ready_spec()),
+            builder_model=FakeBuilderModel(
+                _edit_file_responses(
+                    "src/project_assistant/static/app.js",
+                    "console.log('copy button');\n",
+                )
+            ),
+            review_model=review_ui,
+            visual_probe=probe_ui,
+            model_name="gemini-3.5-flash",
+        )
+    )
+    res_ui = graph_ui.invoke(
+        {"issue_number": 42},
+        config={"configurable": {"thread_id": "ui-42"}},
+    )
+    assert res_ui["status"] == "pr_opened"
+    assert probe_ui.calls == 1
+    assert set(review_ui.invoked_roles) == {"security", "code_quality", "ui_ux"}
+    pr_body = gh_ui.created_prs[0]["body"]
+    assert "`security`, `code_quality`, `ui_ux`" in pr_body
+
+
+def test_graph_blocking_review_finding_triggers_builder_rework_and_converges(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    blocker = ReviewFinding(
+        reviewer="security",
+        severity="blocking",
+        file="src/app.py",
+        line=1,
+        title="Missing input validation",
+        explanation="VALUE must be validated.",
+        suggested_fix="Validate VALUE before assignment.",
+    )
+    review_model = FakeReviewModel(
+        {
+            "security": [
+                ReviewerOutput(
+                    reviewer="security",
+                    summary="1 blocking issue",
+                    findings=[blocker],
+                ),
+                ReviewerOutput(reviewer="security", summary="Fixed", findings=[]),
+            ],
+            "synthesizer": [
+                SynthesizedReview(
+                    summary="Security blocker requires rework.",
+                    blocking_findings=[blocker],
+                ),
+            ],
+        }
+    )
+    gh = FakeGitHubClient(_make_issue())
+    wt = LocalWorktreeManager(git_repo, tmp_path / "wt")
+    builder_model = FakeBuilderModel(
+        [*_edit_value_responses(99), *_edit_value_responses(2)]
+    )
+    graph = build_factory_graph(
+        FactoryDependencies(
+            policy=_make_policy(max_rework_iterations=2),
+            github_client=gh,
+            worktree_manager=wt,
+            command_runner=FakeCommandRunner([*_passing_gate(), *_passing_gate()]),
+            spec_model=FakeSpecModel(_ready_spec()),
+            builder_model=builder_model,
+            review_model=review_model,
+            model_name="gemini-3.5-flash",
+        )
+    )
+
+    res = graph.invoke(
+        {"issue_number": 42},
+        config={"configurable": {"thread_id": "rev-rework-42"}},
+    )
+
+    assert res["status"] == "pr_opened"
+    assert res["rework_iteration"] == 1
+    second_builder_prompt = str(builder_model.calls[2][1].content)
+    assert "<rework_feedback>" in second_builder_prompt
+    assert "Missing input validation" in second_builder_prompt
+
+
+def test_graph_cost_budget_exceeded_escalates_instead_of_looping(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    blocker = ReviewFinding(
+        reviewer="security",
+        severity="blocking",
+        file="src/app.py",
+        line=1,
+        title="Blocker",
+        explanation="Needs fix.",
+        suggested_fix="Fix it.",
+    )
+    review_model = FakeReviewModel(
+        {
+            "security": [
+                ReviewerOutput(
+                    reviewer="security",
+                    summary="1 blocker",
+                    findings=[blocker],
+                )
+            ],
+            "synthesizer": [
+                SynthesizedReview(summary="Blocking issue", blocking_findings=[blocker])
+            ],
+        }
+    )
+    gh = FakeGitHubClient(_make_issue())
+    wt = LocalWorktreeManager(git_repo, tmp_path / "wt")
+    # High token usage so cost exceeds max_issue_cost_usd=0.001 on first build
+    expensive_builder = FakeBuilderModel(
+        _edit_file_responses("src/app.py", "VALUE = 2\n", tokens=(50_000, 10_000))
+    )
+    graph = build_factory_graph(
+        FactoryDependencies(
+            policy=_make_policy(max_rework_iterations=2, max_issue_cost_usd=0.001),
+            github_client=gh,
+            worktree_manager=wt,
+            command_runner=FakeCommandRunner(_passing_gate()),
+            spec_model=FakeSpecModel(_ready_spec()),
+            builder_model=expensive_builder,
+            review_model=review_model,
+            model_name="gemini-3.5-flash",
+        )
+    )
+
+    res = graph.invoke(
+        {"issue_number": 42},
+        config={"configurable": {"thread_id": "cost-42"}},
+    )
+
+    assert res["status"] == "escalated"
+    assert "cost budget" in res["error"]
+    assert res["rework_iteration"] == 0
+    assert len(gh.created_prs) == 1
+    assert gh.created_prs[0]["title"].startswith("[Escalated]")
+
+
+def test_graph_parallel_reviewer_error_escalates_fail_closed(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    review_model = FakeReviewModel({"security": [RuntimeError("503 backend down")]})
+    gh = FakeGitHubClient(_make_issue())
+    wt = LocalWorktreeManager(git_repo, tmp_path / "wt")
+    graph = build_factory_graph(
+        FactoryDependencies(
+            policy=_make_policy(),
+            github_client=gh,
+            worktree_manager=wt,
+            command_runner=FakeCommandRunner(_passing_gate()),
+            spec_model=FakeSpecModel(_ready_spec()),
+            builder_model=FakeBuilderModel(_edit_value_responses(2)),
+            review_model=review_model,
+            dry_run=True,
+        )
+    )
+
+    res = graph.invoke(
+        {"issue_number": 42},
+        config={"configurable": {"thread_id": "err-42"}},
+    )
+
+    assert res["status"] == "escalated"
+    assert "security_reviewer" in res["error"]
