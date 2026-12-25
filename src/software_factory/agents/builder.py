@@ -20,8 +20,9 @@ from langchain_core.tools import BaseTool
 from pydantic import BaseModel, Field, ValidationError
 
 from software_factory.agents.spec_writer import format_spec_markdown
+from software_factory.observability import StageMeter
 from software_factory.sandbox import CommandRunner
-from software_factory.state import IssueInput, SpecDocument
+from software_factory.state import IssueInput, SpecDocument, StageUsage
 from software_factory.tools import build_builder_tools
 
 _DEFAULT_MAX_STEPS = 25
@@ -72,6 +73,7 @@ class BuilderResult(BaseModel):
     notes: str = Field(min_length=1)
     steps_used: int = Field(ge=1)
     hit_step_limit: bool = False
+    usage: StageUsage | None = None
 
 
 class _Invokable(Protocol):
@@ -211,6 +213,7 @@ def run_builder(
     worktree_root: Path,
     runner: CommandRunner,
     model: BuilderChatModel,
+    model_name: str = "unknown",
     max_steps: int = _DEFAULT_MAX_STEPS,
     command_timeout_s: int = _DEFAULT_COMMAND_TIMEOUT_S,
     feedback: str | None = None,
@@ -223,6 +226,7 @@ def run_builder(
     if command_timeout_s < 1:
         raise ValueError("command_timeout_s must be at least 1")
 
+    meter = StageMeter(stage="builder", model=model_name)
     tools = build_builder_tools(
         worktree_root,
         runner=runner,
@@ -249,6 +253,7 @@ def run_builder(
                 f"Expected AIMessage from model, got {type(response).__name__}"
             )
 
+        meter.record_message(response)
         messages.append(response)
         if not response.tool_calls:
             notes = (
@@ -259,6 +264,7 @@ def run_builder(
                 notes=notes,
                 steps_used=step,
                 hit_step_limit=False,
+                usage=meter.finish(),
             )
 
         for idx, tool_call in enumerate(response.tool_calls, start=1):
@@ -277,4 +283,5 @@ def run_builder(
         ),
         steps_used=max_steps,
         hit_step_limit=True,
+        usage=meter.finish(),
     )

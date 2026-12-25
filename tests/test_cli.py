@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +15,7 @@ from software_factory.config import (
     RuntimeSettings,
     SandboxPolicy,
 )
+from software_factory.state import RunCostReport, StageUsage
 
 
 def _sample_policy() -> RepoPolicyConfig:
@@ -170,6 +172,7 @@ def test_cli_run_dry_run_preserves_worktree_and_prints_path(
     )
     monkeypatch.setattr(cli_module, "build_chat_model", lambda _: object())
     monkeypatch.setattr(cli_module, "DockerCommandRunner", lambda _: object())
+    monkeypatch.setattr(cli_module, "DockerPlaywrightProbe", lambda _: object())
 
     class _DummyGH:
         def __init__(self, **kwargs: Any) -> None:
@@ -186,6 +189,18 @@ def test_cli_run_dry_run_preserves_worktree_and_prints_path(
             return {
                 "status": "pr_opened",
                 "worktree_path": str(tmp_path / "ws" / "wt-42"),
+                "cost_report": RunCostReport(
+                    entries=[
+                        StageUsage(
+                            stage="spec_writer",
+                            model="gemini-3.5-flash",
+                            input_tokens=1000,
+                            output_tokens=200,
+                            latency_s=1.5,
+                            cost_usd=0.0008,
+                        )
+                    ]
+                ),
             }
 
     monkeypatch.setattr(cli_module, "RestGitHubClient", _DummyGH)
@@ -199,8 +214,16 @@ def test_cli_run_dry_run_preserves_worktree_and_prints_path(
         output_fn=output.append,
     )
     assert code == 0
+    assert any("LLM usage: 1,000 in / 200 out" in line for line in output)
     assert any("Dry run PASSED" in line for line in output)
     assert any("Worktree preserved for inspection" in line for line in output)
+
+    audit_file = tmp_path / "ws" / "factory_runs.jsonl"
+    assert audit_file.exists()
+    record = json.loads(audit_file.read_text(encoding="utf-8").splitlines()[0])
+    assert record["issue_number"] == 42
+    assert record["status"] == "pr_opened"
+    assert record["total_input_tokens"] == 1000
 
 
 def test_cli_doctor_reports_ok_and_missing_dependencies(

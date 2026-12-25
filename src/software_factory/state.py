@@ -1,4 +1,4 @@
-from typing import Literal, TypedDict
+from typing import Annotated, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -271,6 +271,29 @@ class RunCostReport(BaseModel):
         return round(sum(entry.cost_usd for entry in self.entries), 6)
 
 
+def _merge_cost_reports(
+    existing: RunCostReport | None,
+    update: RunCostReport | None,
+) -> RunCostReport:
+    """Append stage usage entries cleanly across sequential and parallel nodes."""
+    entries: list[StageUsage] = []
+    if existing is not None:
+        entries.extend(existing.entries)
+    if update is not None:
+        entries.extend(update.entries)
+    return RunCostReport(entries=entries)
+
+
+def _merge_review_errors(
+    existing: list[str] | None,
+    update: list[str] | None,
+) -> list[str]:
+    """Collect parallel reviewer failures; passing None resets for a new round."""
+    if update is None:
+        return []
+    return [*(existing or []), *update]
+
+
 class FactoryState(TypedDict, total=False):
     """The LangGraph graph state"""
 
@@ -287,8 +310,9 @@ class FactoryState(TypedDict, total=False):
     security_review: ReviewerOutput | None
     code_quality_review: ReviewerOutput | None
     ui_ux_review: ReviewerOutput | None
+    review_errors: Annotated[list[str], _merge_review_errors]
     synthesized_review: SynthesizedReview | None
-    cost_report: RunCostReport
+    cost_report: Annotated[RunCostReport, _merge_cost_reports]
     rework_iteration: int
     pr: PullRequestResult
     status: Literal[
