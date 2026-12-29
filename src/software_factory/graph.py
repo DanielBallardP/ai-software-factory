@@ -1,12 +1,16 @@
-"""Slice 2 LangGraph StateGraph orchestrator.
+"""Slice 3 LangGraph StateGraph orchestrator.
 
 Wires Stage 1 (Authorized Intake) -> Stage 2 (Spec-Writer + interrupt() sign-off)
 -> Stage 3 (Worktree + Docker Builder) -> Stage 3.5 (Hard Deterministic Gate)
 -> Stage 4 (Parallel Security, Code Quality & Conditional Playwright UI/UX Reviewers
    + Review Synthesizer with retry & USD cost caps)
--> Auditable Draft PR or clean human escalation.
+-> Stage 5 (Fail-Closed Deterministic Risk Policy -> Escalate-Only Approver Agent
+   -> LOW RISK Auto-Merge PR OR HIGH RISK PR + durable interrupt() HITL Gateway).
 """
 
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,10 +18,12 @@ from typing import Any
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import interrupt
 
+from software_factory.agents.approver import ApproverChatModel, run_approver_agent
 from software_factory.agents.builder import BuilderChatModel, BuilderError, run_builder
 from software_factory.agents.reviewers import (
     ReviewChatModel,
@@ -44,6 +50,7 @@ from software_factory.github_client import (
     GitHubClient,
     GitHubClientError,
     IntakeRejectedError,
+    MergeMethod,
     fetch_authorized_issue,
 )
 from software_factory.observability import (
@@ -51,12 +58,18 @@ from software_factory.observability import (
     format_cost_markdown,
     is_cost_budget_exceeded,
 )
+from software_factory.risk_policy import (
+    compute_diff_stats,
+    evaluate_deterministic_risk,
+    format_risk_markdown,
+)
 from software_factory.sandbox import CommandRunner, SandboxError, WorktreeManager
 from software_factory.state import (
     FactoryState,
     GateReport,
     IssueInput,
     ReviewerKind,
+    RiskDecision,
     RunCostReport,
     SpecDocument,
     StageUsage,
@@ -66,6 +79,7 @@ from software_factory.state import (
 from software_factory.visual_probe import VisualProbe, should_run_ui_review
 
 _MAX_COMMIT_SUBJECT_LEN = 72
+HIGH_RISK_LABEL = "needs-human-approval"
 
 ALLOWED_MSGPACK_MODULES: tuple[tuple[str, str], ...] = (
     ("software_factory.state", "IssueInput"),
@@ -80,6 +94,7 @@ ALLOWED_MSGPACK_MODULES: tuple[tuple[str, str], ...] = (
     ("software_factory.state", "VisualProbeReport"),
     ("software_factory.state", "StageUsage"),
     ("software_factory.state", "RunCostReport"),
+    ("software_factory.state", "RiskDecision"),
 )
 
 
@@ -93,6 +108,20 @@ def build_memory_checkpointer() -> InMemorySaver:
     return InMemorySaver(serde=build_checkpoint_serializer())
 
 
+@contextmanager
+def open_sqlite_checkpointer(db_path: Path) -> Iterator[SqliteSaver]:
+    """Open a thread-safe durable SqliteSaver and close its connection cleanly."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    # Parallel Stage 4 supersteps execute across worker threads in LangGraph.
+    conn = sqlite3.connect(str(db_path), check_same_thread=False)
+    try:
+        saver = SqliteSaver(conn, serde=build_checkpoint_serializer())
+        saver.setup()
+        yield saver
+    finally:
+        conn.close()
+
+
 @dataclass(slots=True)
 class FactoryDependencies:
     """Injected host-side dependencies (never serialized into LangGraph checkpoints)."""
@@ -104,10 +133,12 @@ class FactoryDependencies:
     spec_model: SpecChatModel
     builder_model: BuilderChatModel
     review_model: ReviewChatModel | None = None
+    approver_model: ApproverChatModel | None = None
     visual_probe: VisualProbe | None = None
     model_name: str = "unknown"
     github_token: str = ""
     base_ref: str = "HEAD"
+    merge_method: MergeMethod = "SQUASH"
     dry_run: bool = False
 
 
@@ -138,11 +169,13 @@ def format_pr_body(
     rework_iterations: int,
     synthesized_review: SynthesizedReview | None = None,
     reviewers_run: list[ReviewerKind] | None = None,
+    risk_decision: RiskDecision | None = None,
+    diff: str = "",
     cost_report: RunCostReport | None = None,
     escalated: bool = False,
     escalation_reason: str = "",
 ) -> str:
-    """Render an auditable Draft PR description summarizing Stages 2–4 & LLMOps cost."""
+    """Render an auditable PR description summarizing Stages 2–5 & LLMOps cost."""
     sections: list[str] = [
         f"Closes #{issue.number}" if not escalated else f"Relates to #{issue.number}",
     ]
@@ -156,6 +189,12 @@ def format_pr_body(
         if escalation_reason:
             banner += f"\n> **Reason:** {escalation_reason}"
         sections.append(banner)
+    elif risk_decision is not None and risk_decision.tier == "high":
+        sections.append(
+            "> [!CAUTION]\n"
+            "> **HIGH RISK — Human Sign-Off Required:** Auto-merge is disabled. "
+            "Review the risk governance section below before merging."
+        )
 
     sections.append(format_spec_markdown(spec))
 
@@ -183,6 +222,11 @@ def format_pr_body(
     )
     sections.append(f"### Stage 4 Multi-Agent Review\n\n{review_md}")
 
+    if risk_decision is not None:
+        stats = compute_diff_stats(diff) if diff.strip() else None
+        risk_md = format_risk_markdown(risk_decision, diff_stats=stats)
+        sections.append(f"### Stage 5 Risk Governance\n\n{risk_md}")
+
     sections.append(f"### LLMOps Usage & Cost\n\n{format_cost_markdown(cost_report)}")
 
     return "\n\n".join(sections)
@@ -202,15 +246,18 @@ def build_factory_graph(
     *,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
-    """Compile the Slice 2 LangGraph workflow with parallel Stage 4 review fan-out."""
+    """Compile the full Slice 3 LangGraph workflow (Stages 1–5)."""
     active_checkpointer: BaseCheckpointSaver[Any] = (
         checkpointer if checkpointer is not None else build_memory_checkpointer()
     )
     active_review_model: ReviewChatModel = (
         deps.review_model if deps.review_model is not None else deps.spec_model
     )
+    active_approver_model: ApproverChatModel = (
+        deps.approver_model if deps.approver_model is not None else active_review_model
+    )
 
-    # --- Nodes ---
+    # --- Stage 1 & 2 Nodes ---
 
     def intake_node(state: FactoryState) -> dict[str, Any]:
         issue_number = state.get("issue_number")
@@ -278,7 +325,7 @@ def build_factory_graph(
         return {"status": "needs_clarification"}
 
     def spec_approval_node(state: FactoryState) -> dict[str, Any]:
-        """Optional HITL sign-off gate using LangGraph interrupt() (replay-safe)."""
+        """Optional Stage 2 HITL sign-off gate using LangGraph interrupt()."""
         if not deps.policy.intake.require_spec_approval:
             return {"spec_approved": True}
 
@@ -301,6 +348,8 @@ def build_factory_graph(
             "status": "rejected",
             "error": "Specification rejected during human sign-off.",
         }
+
+    # --- Stage 3 & 3.5 Nodes ---
 
     def setup_worktree_node(state: FactoryState) -> dict[str, Any]:
         issue = state["issue"]
@@ -378,7 +427,6 @@ def build_factory_graph(
                     "status": "escalated",
                     "error": "Builder produced no file changes to commit.",
                 }
-            # Reset Stage 4 slots cleanly before fanning out parallel reviewers
             return {
                 "gate_report": report,
                 "visual_probe": None,
@@ -386,6 +434,7 @@ def build_factory_graph(
                 "code_quality_review": None,
                 "ui_ux_review": None,
                 "synthesized_review": None,
+                "risk_decision": None,
                 "review_errors": None,
                 "status": "reviewing",
             }
@@ -419,7 +468,7 @@ def build_factory_graph(
             ),
         }
 
-    # --- Stage 4 Parallel Reviewers (write disjoint keys + reduced cost/errors) ---
+    # --- Stage 4 Parallel Reviewers + Synthesizer ---
 
     def security_reviewer_node(state: FactoryState) -> dict[str, Any]:
         try:
@@ -556,9 +605,41 @@ def build_factory_graph(
             ),
         }
 
-    # --- Delivery & Escalation ---
+    # --- Stage 5 Fail-Closed Risk Policy, Approver & Delivery ---
 
-    def open_pr_node(state: FactoryState) -> dict[str, Any]:
+    def risk_policy_node(state: FactoryState) -> dict[str, Any]:
+        """Stage 5a deterministic floor — forces HIGH RISK on any rule match."""
+        decision = evaluate_deterministic_risk(
+            diff=state.get("diff", ""),
+            policy=deps.policy.risk_policy,
+            rework_iterations=state.get("rework_iteration", 0),
+            gate_report=state.get("gate_report"),
+            synthesized_review=state.get("synthesized_review"),
+        )
+        return {"risk_decision": decision}
+
+    def approver_node(state: FactoryState) -> dict[str, Any]:
+        """Stage 5b semantic escalate-only check for low-risk candidates."""
+        det_decision = state["risk_decision"]
+        assert det_decision is not None
+        final_decision, usage = run_approver_agent(
+            issue=state["issue"],
+            spec=state["spec"],
+            diff=state.get("diff", ""),
+            gate_report=state.get("gate_report"),
+            synthesized_review=state.get("synthesized_review"),
+            deterministic_decision=det_decision,
+            model=active_approver_model,
+            model_name=deps.model_name,
+            reviewers_run=_active_reviewer_kinds(state),
+        )
+        return {
+            "risk_decision": final_decision,
+            "cost_report": RunCostReport(entries=[usage]),
+        }
+
+    def open_auto_merge_pr_node(state: FactoryState) -> dict[str, Any]:
+        """Open verified LOW RISK PR (non-draft) and enable GitHub Auto-Merge."""
         issue = state["issue"]
         spec = state["spec"]
         worktree_path = Path(state["worktree_path"])
@@ -582,6 +663,8 @@ def build_factory_graph(
             rework_iterations=state.get("rework_iteration", 0),
             synthesized_review=state.get("synthesized_review"),
             reviewers_run=_active_reviewer_kinds(state),
+            risk_decision=state.get("risk_decision"),
+            diff=diff,
             cost_report=state.get("cost_report"),
             escalated=False,
         )
@@ -605,12 +688,130 @@ def build_factory_graph(
                 body=body,
                 head=branch_name,
                 base=deps.policy.default_branch,
-                draft=True,
+                draft=False,
             )
         except (SandboxError, GitHubClientError) as exc:
             return {"status": "escalated", "error": str(exc)}
 
-        return {"pr": pr, "status": "pr_opened"}
+        warning: str | None = None
+        if pr.node_id:
+            try:
+                deps.github_client.enable_auto_merge(
+                    pr.node_id,
+                    merge_method=deps.merge_method,
+                )
+            except (GitHubClientError, ValueError) as exc:
+                warning = f"PR opened, but GitHub Auto-Merge was not enabled: {exc}"
+        else:
+            warning = (
+                "PR opened, but node_id was missing so Auto-Merge was not enabled."
+            )
+
+        update: dict[str, Any] = {"pr": pr, "status": "pr_opened"}
+        if warning:
+            update["error"] = warning
+        return update
+
+    def open_high_risk_pr_node(state: FactoryState) -> dict[str, Any]:
+        """Open HIGH RISK PR labeled needs-human-approval before HITL interrupt()."""
+        issue = state["issue"]
+        spec = state["spec"]
+        worktree_path = Path(state["worktree_path"])
+        branch_name = state["branch_name"]
+        diff = state.get("diff", "")
+
+        if not diff.strip():
+            return {
+                "status": "escalated",
+                "error": "Builder produced no file changes to commit.",
+            }
+
+        if deps.dry_run:
+            return {"status": "awaiting_human_approval"}
+
+        body = format_pr_body(
+            issue=issue,
+            spec=spec,
+            gate_report=state.get("gate_report"),
+            builder_notes=state.get("builder_notes", ""),
+            rework_iterations=state.get("rework_iteration", 0),
+            synthesized_review=state.get("synthesized_review"),
+            reviewers_run=_active_reviewer_kinds(state),
+            risk_decision=state.get("risk_decision"),
+            diff=diff,
+            cost_report=state.get("cost_report"),
+            escalated=False,
+        )
+        try:
+            committed = deps.worktree_manager.commit_all(
+                worktree_path,
+                _commit_subject("feat", issue),
+            )
+            if not committed:
+                return {
+                    "status": "escalated",
+                    "error": "Builder produced no file changes to commit.",
+                }
+            deps.worktree_manager.push_branch(
+                worktree_path,
+                branch_name,
+                token=deps.github_token or None,
+            )
+            pr = deps.github_client.create_pull_request(
+                title=f"[High Risk] Issue #{issue.number}: {issue.title}",
+                body=body,
+                head=branch_name,
+                base=deps.policy.default_branch,
+                draft=False,
+            )
+        except (SandboxError, GitHubClientError) as exc:
+            return {"status": "escalated", "error": str(exc)}
+
+        # Best-effort label & reviewer assignment (non-fatal e.g. self-review 422)
+        with suppress(GitHubClientError):
+            deps.github_client.add_labels(pr.number, [HIGH_RISK_LABEL])
+        with suppress(GitHubClientError):
+            deps.github_client.request_reviewers(
+                pr.number, deps.policy.intake.allowed_actors
+            )
+
+        return {"pr": pr, "status": "awaiting_human_approval"}
+
+    def hitl_approval_node(state: FactoryState) -> dict[str, Any]:
+        """Stage 5 HITL gateway — pauses durably via interrupt() for human sign-off."""
+        issue = state["issue"]
+        pr = state.get("pr")
+        risk_decision = state.get("risk_decision")
+        diff = state.get("diff", "")
+
+        decision = interrupt(
+            {
+                "kind": "high_risk_approval",
+                "issue_number": issue.number,
+                "issue_title": issue.title,
+                "pr_number": pr.number if pr is not None else None,
+                "pr_url": pr.url if pr is not None else None,
+                "risk_markdown": format_risk_markdown(
+                    risk_decision,
+                    diff_stats=compute_diff_stats(diff) if diff.strip() else None,
+                ),
+            }
+        )
+
+        if _is_approved(decision):
+            if not deps.dry_run and pr is not None:
+                with suppress(GitHubClientError):
+                    deps.github_client.post_issue_comment(
+                        pr.number,
+                        "Human sign-off granted via AI Software Factory HITL gateway.",
+                    )
+            return {"hitl_approved": True, "status": "pr_opened"}
+
+        return {
+            "hitl_approved": False,
+            "status": "rejected",
+            "error": "High-risk PR rejected during human sign-off.",
+        }
 
     def escalate_node(state: FactoryState) -> dict[str, Any]:
         """Push partial work (if any) to a Draft PR with unresolved failure details."""
@@ -639,6 +840,8 @@ def build_factory_graph(
             rework_iterations=state.get("rework_iteration", 0),
             synthesized_review=state.get("synthesized_review"),
             reviewers_run=_active_reviewer_kinds(state),
+            risk_decision=state.get("risk_decision"),
+            diff=state.get("diff", ""),
             cost_report=state.get("cost_report"),
             escalated=True,
             escalation_reason=reason,
@@ -710,7 +913,28 @@ def build_factory_graph(
             return "builder"
         if status == "escalated":
             return "escalate"
-        return "open_pr"
+        return "risk_policy"
+
+    def route_after_risk_policy(state: FactoryState) -> str:
+        decision = state.get("risk_decision")
+        if decision is not None and decision.tier == "low":
+            return "approver"
+        return "open_high_risk_pr"
+
+    def route_after_approver(state: FactoryState) -> str:
+        decision = state.get("risk_decision")
+        if (
+            decision is not None
+            and decision.tier == "low"
+            and decision.auto_merge_eligible
+        ):
+            return "open_auto_merge_pr"
+        return "open_high_risk_pr"
+
+    def route_after_high_risk_pr(state: FactoryState) -> str:
+        if state.get("status") == "awaiting_human_approval":
+            return "hitl_approval"
+        return END
 
     # --- Graph assembly ---
 
@@ -726,7 +950,11 @@ def build_factory_graph(
     builder.add_node("code_quality_reviewer", code_quality_reviewer_node)
     builder.add_node("ui_ux_reviewer", ui_ux_reviewer_node)
     builder.add_node("review_synthesizer", review_synthesizer_node)
-    builder.add_node("open_pr", open_pr_node)
+    builder.add_node("risk_policy", risk_policy_node)
+    builder.add_node("approver", approver_node)
+    builder.add_node("open_auto_merge_pr", open_auto_merge_pr_node)
+    builder.add_node("open_high_risk_pr", open_high_risk_pr_node)
+    builder.add_node("hitl_approval", hitl_approval_node)
     builder.add_node("escalate", escalate_node)
 
     builder.add_edge(START, "intake")
@@ -777,9 +1005,28 @@ def build_factory_graph(
     builder.add_conditional_edges(
         "review_synthesizer",
         route_after_synthesizer,
-        {"builder": "builder", "open_pr": "open_pr", "escalate": "escalate"},
+        {"builder": "builder", "risk_policy": "risk_policy", "escalate": "escalate"},
     )
-    builder.add_edge("open_pr", END)
+    builder.add_conditional_edges(
+        "risk_policy",
+        route_after_risk_policy,
+        {"approver": "approver", "open_high_risk_pr": "open_high_risk_pr"},
+    )
+    builder.add_conditional_edges(
+        "approver",
+        route_after_approver,
+        {
+            "open_auto_merge_pr": "open_auto_merge_pr",
+            "open_high_risk_pr": "open_high_risk_pr",
+        },
+    )
+    builder.add_edge("open_auto_merge_pr", END)
+    builder.add_conditional_edges(
+        "open_high_risk_pr",
+        route_after_high_risk_pr,
+        {"hitl_approval": "hitl_approval", END: END},
+    )
+    builder.add_edge("hitl_approval", END)
     builder.add_edge("escalate", END)
 
     return builder.compile(checkpointer=active_checkpointer)

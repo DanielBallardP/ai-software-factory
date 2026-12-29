@@ -10,12 +10,16 @@ from typing import Any
 from langgraph.types import Command
 from pydantic import ValidationError
 
-from software_factory.config import RuntimeSettings, load_repo_policy
+from software_factory.config import (
+    RepoPolicyConfig,
+    RuntimeSettings,
+    load_repo_policy,
+)
 from software_factory.github_client import RestGitHubClient
 from software_factory.graph import (
     FactoryDependencies,
     build_factory_graph,
-    build_memory_checkpointer,
+    open_sqlite_checkpointer,
 )
 from software_factory.llm import build_chat_model
 from software_factory.observability import append_run_audit_log
@@ -40,7 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     run_parser = subparsers.add_parser(
         "run",
-        help="Run the Slice 1 pipeline on one authorized GitHub issue.",
+        help="Run the full pipeline (Stages 1-5) on one authorized GitHub issue.",
     )
     run_parser.add_argument(
         "--issue",
@@ -55,16 +59,70 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to target repo policy YAML (defaults to ASF_CONFIG_PATH).",
     )
     run_parser.add_argument(
+        "--thread-id",
+        type=str,
+        default=None,
+        help="Durable LangGraph checkpoint thread ID (defaults to 'issue-<N>').",
+    )
+    run_parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Run locally through the deterministic gate without pushing or posting.",
+        help="Run locally through Stage 5 without pushing, posting, or opening PRs.",
     )
     run_parser.add_argument(
         "--auto-approve-spec",
         action="store_true",
-        help="Skip spec sign-off prompt when require_spec_approval is true.",
+        help="Skip Stage 2 spec prompt (never bypasses Stage 5 HIGH RISK sign-off).",
     )
     run_parser.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="Exit cleanly on HITL interrupts; resume later via `factory resume`.",
+    )
+    run_parser.add_argument(
+        "--keep-worktree",
+        action="store_true",
+        help="Keep the issue worktree directory after a successful run.",
+    )
+
+    resume_parser = subparsers.add_parser(
+        "resume",
+        help="Resume a paused LangGraph HITL checkpoint from SQLite.",
+    )
+    resume_parser.add_argument(
+        "--thread",
+        type=str,
+        required=True,
+        help="Checkpoint thread ID to resume (e.g. 'issue-42').",
+    )
+    decision_group = resume_parser.add_mutually_exclusive_group(required=True)
+    decision_group.add_argument(
+        "--approve",
+        action="store_true",
+        help="Approve the pending HITL gate and continue execution.",
+    )
+    decision_group.add_argument(
+        "--reject",
+        action="store_true",
+        help="Reject the pending HITL gate and stop execution.",
+    )
+    resume_parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to target repo policy YAML (defaults to ASF_CONFIG_PATH).",
+    )
+    resume_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Resume in dry-run mode without pushing or opening PRs.",
+    )
+    resume_parser.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="Exit cleanly if a subsequent HITL gate pauses again.",
+    )
+    resume_parser.add_argument(
         "--keep-worktree",
         action="store_true",
         help="Keep the issue worktree directory after a successful run.",
@@ -92,125 +150,143 @@ def _prompt_yes_no(prompt: str, input_fn: InputFn) -> bool:
     return answer in {"y", "yes"}
 
 
+def _print_interrupt_payload(
+    payload: Any,
+    *,
+    thread_id: str,
+    no_wait: bool,
+    output_fn: OutputFn,
+) -> None:
+    if isinstance(payload, dict) and payload.get("kind") == "spec_approval":
+        issue_num = payload.get("issue_number")
+        issue_title = payload.get("issue_title", "")
+        spec_md = payload.get("spec_markdown", "")
+        output_fn(
+            f"\n--- Spec Sign-Off Required (Issue #{issue_num}: {issue_title}) ---"
+        )
+        output_fn(str(spec_md))
+        output_fn("-" * 60)
+    elif isinstance(payload, dict) and payload.get("kind") == "high_risk_approval":
+        issue_num = payload.get("issue_number")
+        issue_title = payload.get("issue_title", "")
+        pr_url = payload.get("pr_url")
+        risk_md = payload.get("risk_markdown", "")
+        output_fn(
+            f"\n--- HIGH RISK Human Sign-Off Required "
+            f"(Issue #{issue_num}: {issue_title}) ---"
+        )
+        if pr_url:
+            output_fn(f"Pull Request: {pr_url}")
+        output_fn(str(risk_md))
+        output_fn("-" * 60)
+    else:
+        output_fn(f"Unhandled graph interrupt: {payload!r}")
+
+    if no_wait:
+        output_fn(
+            f"Paused durably on thread '{thread_id}'. Resume later with:\n"
+            f"  uv run factory resume --thread {thread_id} --approve\n"
+            f"  uv run factory resume --thread {thread_id} --reject"
+        )
+
+
 def _handle_interrupts(
     graph: Any,
     initial_result: dict[str, Any],
     *,
     thread_config: dict[str, Any],
+    thread_id: str,
     auto_approve_spec: bool,
+    no_wait: bool,
     input_fn: InputFn,
     output_fn: OutputFn,
-) -> dict[str, Any]:
-    """Drive LangGraph interrupt() pauses interactively until graph completion."""
+) -> tuple[dict[str, Any], bool]:
+    """Drive LangGraph interrupt() pauses; returns (state, paused_for_later)."""
     result = initial_result
     while interrupts := result.get("__interrupt__"):
         payload = interrupts[0].value
-        if isinstance(payload, dict) and payload.get("kind") == "spec_approval":
-            issue_num = payload.get("issue_number")
-            issue_title = payload.get("issue_title", "")
-            spec_md = payload.get("spec_markdown", "")
-            output_fn(
-                f"\n--- Spec Sign-Off Required (Issue #{issue_num}: {issue_title}) ---"
+        kind = payload.get("kind") if isinstance(payload, dict) else None
+
+        if kind == "spec_approval":
+            _print_interrupt_payload(
+                payload, thread_id=thread_id, no_wait=no_wait, output_fn=output_fn
             )
-            output_fn(str(spec_md))
-            output_fn("-" * 60)
             if auto_approve_spec:
-                output_fn("Auto-approving specification (--auto-approve-spec).")
+                output_fn("Auto-approving Stage 2 specification (--auto-approve-spec).")
                 approved = True
+            elif no_wait:
+                return result, True
             else:
                 approved = _prompt_yes_no(
                     "Approve specification and start Builder? [y/N]: ",
                     input_fn,
                 )
             result = graph.invoke(Command(resume=approved), config=thread_config)
+        elif kind == "high_risk_approval":
+            _print_interrupt_payload(
+                payload, thread_id=thread_id, no_wait=no_wait, output_fn=output_fn
+            )
+            if no_wait:
+                return result, True
+            approved = _prompt_yes_no(
+                "Grant human sign-off for this HIGH RISK PR? [y/N]: ",
+                input_fn,
+            )
+            result = graph.invoke(Command(resume=approved), config=thread_config)
         else:
             output_fn(f"Unhandled graph interrupt: {payload!r}; aborting fail-closed.")
             result = graph.invoke(Command(resume=False), config=thread_config)
-    return result
+    return result, False
 
 
-def _run_command(
-    args: argparse.Namespace,
+def _load_runtime_and_policy(
+    config_override: Path | None,
     *,
-    input_fn: InputFn = input,
-    output_fn: OutputFn = print,
-) -> int:
-    if args.issue < 1:
-        output_fn("Error: --issue must be a positive integer.")
-        return 2
-
+    output_fn: OutputFn,
+) -> tuple[RuntimeSettings, RepoPolicyConfig, Any] | None:
     try:
         settings = RuntimeSettings()
-        config_path = args.config or settings.config_path
+        config_path = config_override or settings.config_path
         policy = load_repo_policy(config_path)
     except (OSError, ValueError, ValidationError) as exc:
         output_fn(f"Configuration error: {exc}")
-        return 1
+        return None
 
     if not settings.github_token.strip():
-        output_fn(
-            "Configuration error: ASF_GITHUB_TOKEN is required to fetch GitHub issues."
-        )
-        return 1
+        output_fn("Configuration error: ASF_GITHUB_TOKEN is required to access GitHub.")
+        return None
 
     try:
         model = build_chat_model(settings)
     except ValueError as exc:
         output_fn(f"Configuration error: {exc}")
-        return 1
+        return None
 
-    workspace_root = settings.workspace_dir.resolve()
-    base_repo_path = workspace_root / "repos" / policy.owner / policy.repo_name
-    worktrees_dir = workspace_root / "worktrees" / policy.owner / policy.repo_name
+    return settings, policy, model
 
-    worktree_manager = WorktreeManager(base_repo_path, worktrees_dir)
-    command_runner = DockerCommandRunner(policy.sandbox)
-    visual_probe = DockerPlaywrightProbe(policy.sandbox)
 
-    output_fn(
-        f"Starting AI Software Factory for {policy.repo}#{args.issue} "
-        f"(provider={settings.llm_provider}, model={settings.llm_model}, "
-        f"dry_run={args.dry_run})"
-    )
-
-    with RestGitHubClient(
-        owner=policy.owner,
-        repo=policy.repo_name,
-        token=settings.github_token,
-    ) as github_client:
-        deps = FactoryDependencies(
-            policy=policy,
-            github_client=github_client,
-            worktree_manager=worktree_manager,
-            command_runner=command_runner,
-            spec_model=model,
-            builder_model=model,
-            review_model=model,
-            visual_probe=visual_probe,
-            model_name=settings.llm_model,
-            github_token=settings.github_token,
-            base_ref=f"origin/{policy.default_branch}",
-            dry_run=args.dry_run,
-        )
-        graph = build_factory_graph(deps, checkpointer=build_memory_checkpointer())
-        thread_config = {"configurable": {"thread_id": f"issue-{args.issue}"}}
-
-        initial = graph.invoke({"issue_number": args.issue}, config=thread_config)
-        final_state = _handle_interrupts(
-            graph,
-            initial,
-            thread_config=thread_config,
-            auto_approve_spec=args.auto_approve_spec,
-            input_fn=input_fn,
-            output_fn=output_fn,
-        )
+def _finalize_cli_outcome(
+    final_state: dict[str, Any],
+    *,
+    paused: bool,
+    issue_number: int | None,
+    policy: RepoPolicyConfig,
+    workspace_root: Path,
+    worktree_manager: WorktreeManager,
+    dry_run: bool,
+    keep_worktree: bool,
+    output_fn: OutputFn,
+) -> int:
+    if paused:
+        return 0
 
     status = final_state.get("status", "escalated")
     pr = final_state.get("pr")
     error = final_state.get("error")
     worktree_str = final_state.get("worktree_path")
-
+    risk_decision = final_state.get("risk_decision")
     cost_report = final_state.get("cost_report")
+
     if cost_report is not None and cost_report.entries:
         output_fn(
             f"LLM usage: {cost_report.total_input_tokens:,} in / "
@@ -218,26 +294,39 @@ def _run_command(
             f"{cost_report.total_latency_s:.1f}s, "
             f"${cost_report.total_cost_usd:.4f}"
         )
-    try:
-        append_run_audit_log(
-            workspace_root / "factory_runs.jsonl",
-            repo=policy.repo,
-            issue_number=args.issue,
-            status=status,
-            rework_iterations=final_state.get("rework_iteration", 0),
-            cost_report=cost_report,
-        )
-    except OSError as exc:
-        output_fn(f"Warning: Failed to write audit log: {exc}")
+
+    effective_issue = issue_number or final_state.get("issue_number")
+    if isinstance(effective_issue, int) and effective_issue >= 1:
+        try:
+            append_run_audit_log(
+                workspace_root / "factory_runs.jsonl",
+                repo=policy.repo,
+                issue_number=effective_issue,
+                status=status,
+                rework_iterations=final_state.get("rework_iteration", 0),
+                cost_report=cost_report,
+            )
+        except OSError as exc:
+            output_fn(f"Warning: Failed to write audit log: {exc}")
 
     if status == "pr_opened":
-        if args.dry_run:
+        if dry_run:
+            tier = risk_decision.tier.upper() if risk_decision is not None else "N/A"
             output_fn(
-                "Dry run PASSED all deterministic checks (skipping push & PR creation)."
+                f"Dry run PASSED through Stage 5 (risk={tier}; skipping push & PR)."
             )
         elif pr is not None:
-            output_fn(f"Draft PR opened: {pr.url} (branch: {pr.branch})")
-        if worktree_str and not args.keep_worktree and not args.dry_run:
+            auto_note = (
+                " [Auto-Merge enabled]"
+                if risk_decision is not None
+                and risk_decision.auto_merge_eligible
+                and not error
+                else ""
+            )
+            output_fn(f"PR opened: {pr.url} (branch: {pr.branch}){auto_note}")
+        if error:
+            output_fn(f"Warning: {error}")
+        if worktree_str and not keep_worktree and not dry_run:
             try:
                 worktree_manager.remove_worktree(Path(worktree_str))
             except SandboxError as exc:
@@ -247,8 +336,8 @@ def _run_command(
         return 0
 
     if status == "needs_clarification":
-        action = "Dry run: would post" if args.dry_run else "Posted"
-        output_fn(f"{action} clarifying questions on issue #{args.issue}.")
+        action = "Dry run: would post" if dry_run else "Posted"
+        output_fn(f"{action} clarifying questions on issue #{effective_issue}.")
         return 0
 
     if status == "rejected":
@@ -261,6 +350,178 @@ def _run_command(
     if worktree_str:
         output_fn(f"Worktree preserved for inspection: {worktree_str}")
     return 1
+
+
+def _run_command(
+    args: argparse.Namespace,
+    *,
+    input_fn: InputFn = input,
+    output_fn: OutputFn = print,
+) -> int:
+    if args.issue < 1:
+        output_fn("Error: --issue must be a positive integer.")
+        return 2
+
+    loaded = _load_runtime_and_policy(args.config, output_fn=output_fn)
+    if loaded is None:
+        return 1
+    settings, policy, model = loaded
+
+    workspace_root = settings.workspace_dir.resolve()
+    base_repo_path = workspace_root / "repos" / policy.owner / policy.repo_name
+    worktrees_dir = workspace_root / "worktrees" / policy.owner / policy.repo_name
+    checkpoints_db = workspace_root / "checkpoints.sqlite3"
+    thread_id = (args.thread_id or "").strip() or f"issue-{args.issue}"
+
+    worktree_manager = WorktreeManager(base_repo_path, worktrees_dir)
+    command_runner = DockerCommandRunner(policy.sandbox)
+    visual_probe = DockerPlaywrightProbe(policy.sandbox)
+
+    output_fn(
+        f"Starting AI Software Factory for {policy.repo}#{args.issue} "
+        f"(provider={settings.llm_provider}, model={settings.llm_model}, "
+        f"thread={thread_id}, dry_run={args.dry_run})"
+    )
+
+    with (
+        RestGitHubClient(
+            owner=policy.owner,
+            repo=policy.repo_name,
+            token=settings.github_token,
+        ) as github_client,
+        open_sqlite_checkpointer(checkpoints_db) as checkpointer,
+    ):
+        deps = FactoryDependencies(
+            policy=policy,
+            github_client=github_client,
+            worktree_manager=worktree_manager,
+            command_runner=command_runner,
+            spec_model=model,
+            builder_model=model,
+            review_model=model,
+            approver_model=model,
+            visual_probe=visual_probe,
+            model_name=settings.llm_model,
+            github_token=settings.github_token,
+            base_ref=f"origin/{policy.default_branch}",
+            dry_run=args.dry_run,
+        )
+        graph = build_factory_graph(deps, checkpointer=checkpointer)
+        thread_config = {"configurable": {"thread_id": thread_id}}
+
+        initial = graph.invoke({"issue_number": args.issue}, config=thread_config)
+        final_state, paused = _handle_interrupts(
+            graph,
+            initial,
+            thread_config=thread_config,
+            thread_id=thread_id,
+            auto_approve_spec=args.auto_approve_spec,
+            no_wait=args.no_wait,
+            input_fn=input_fn,
+            output_fn=output_fn,
+        )
+
+    return _finalize_cli_outcome(
+        final_state,
+        paused=paused,
+        issue_number=args.issue,
+        policy=policy,
+        workspace_root=workspace_root,
+        worktree_manager=worktree_manager,
+        dry_run=args.dry_run,
+        keep_worktree=args.keep_worktree,
+        output_fn=output_fn,
+    )
+
+
+def _resume_command(
+    args: argparse.Namespace,
+    *,
+    input_fn: InputFn = input,
+    output_fn: OutputFn = print,
+) -> int:
+    thread_id = args.thread.strip()
+    if not thread_id:
+        output_fn("Error: --thread must be non-empty.")
+        return 2
+
+    loaded = _load_runtime_and_policy(args.config, output_fn=output_fn)
+    if loaded is None:
+        return 1
+    settings, policy, model = loaded
+
+    workspace_root = settings.workspace_dir.resolve()
+    base_repo_path = workspace_root / "repos" / policy.owner / policy.repo_name
+    worktrees_dir = workspace_root / "worktrees" / policy.owner / policy.repo_name
+    checkpoints_db = workspace_root / "checkpoints.sqlite3"
+
+    if not checkpoints_db.exists():
+        output_fn(f"Error: No checkpoint database found at {checkpoints_db}.")
+        return 1
+
+    worktree_manager = WorktreeManager(base_repo_path, worktrees_dir)
+    command_runner = DockerCommandRunner(policy.sandbox)
+    visual_probe = DockerPlaywrightProbe(policy.sandbox)
+    approved = bool(args.approve)
+
+    with (
+        RestGitHubClient(
+            owner=policy.owner,
+            repo=policy.repo_name,
+            token=settings.github_token,
+        ) as github_client,
+        open_sqlite_checkpointer(checkpoints_db) as checkpointer,
+    ):
+        deps = FactoryDependencies(
+            policy=policy,
+            github_client=github_client,
+            worktree_manager=worktree_manager,
+            command_runner=command_runner,
+            spec_model=model,
+            builder_model=model,
+            review_model=model,
+            approver_model=model,
+            visual_probe=visual_probe,
+            model_name=settings.llm_model,
+            github_token=settings.github_token,
+            base_ref=f"origin/{policy.default_branch}",
+            dry_run=args.dry_run,
+        )
+        graph = build_factory_graph(deps, checkpointer=checkpointer)
+        thread_config = {"configurable": {"thread_id": thread_id}}
+
+        snapshot = graph.get_state(thread_config)
+        if not snapshot.next:
+            output_fn(
+                f"Error: Thread '{thread_id}' has no pending HITL interrupt to resume."
+            )
+            return 1
+
+        action = "Approving" if approved else "Rejecting"
+        output_fn(f"{action} pending HITL checkpoint on thread '{thread_id}'...")
+        resumed = graph.invoke(Command(resume=approved), config=thread_config)
+        final_state, paused = _handle_interrupts(
+            graph,
+            resumed,
+            thread_config=thread_config,
+            thread_id=thread_id,
+            auto_approve_spec=False,
+            no_wait=args.no_wait,
+            input_fn=input_fn,
+            output_fn=output_fn,
+        )
+
+    return _finalize_cli_outcome(
+        final_state,
+        paused=paused,
+        issue_number=None,
+        policy=policy,
+        workspace_root=workspace_root,
+        worktree_manager=worktree_manager,
+        dry_run=args.dry_run,
+        keep_worktree=args.keep_worktree,
+        output_fn=output_fn,
+    )
 
 
 def _check_cli_command(cmd: list[str]) -> tuple[bool, str]:
@@ -354,6 +615,8 @@ def main(
 
     if args.command == "run":
         return _run_command(args, input_fn=input_fn, output_fn=output_fn)
+    if args.command == "resume":
+        return _resume_command(args, input_fn=input_fn, output_fn=output_fn)
     if args.command == "doctor":
         return _doctor_command(args, output_fn=output_fn)
 

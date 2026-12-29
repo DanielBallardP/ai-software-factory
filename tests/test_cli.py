@@ -15,7 +15,12 @@ from software_factory.config import (
     RuntimeSettings,
     SandboxPolicy,
 )
-from software_factory.state import RunCostReport, StageUsage
+from software_factory.state import (
+    PullRequestResult,
+    RiskDecision,
+    RunCostReport,
+    StageUsage,
+)
 
 
 def _sample_policy() -> RepoPolicyConfig:
@@ -77,7 +82,7 @@ def test_cli_run_requires_github_token_and_valid_llm_config(
     assert any("Configuration error" in line for line in out_llm)
 
 
-def test_cli_handle_interrupts_approve_reject_eof_auto_and_unknown() -> None:
+def test_cli_handle_interrupts_spec_high_risk_no_wait_and_unknown() -> None:
     class _FakeInterruptGraph:
         def __init__(self) -> None:
             self.resumed: list[Any] = []
@@ -88,7 +93,7 @@ def test_cli_handle_interrupts_approve_reject_eof_auto_and_unknown() -> None:
             self.resumed.append(cmd.resume)
             return {"status": "pr_opened" if cmd.resume is True else "rejected"}
 
-    interrupt_payload = {
+    spec_interrupt = {
         "__interrupt__": [
             SimpleNamespace(
                 value={
@@ -100,17 +105,34 @@ def test_cli_handle_interrupts_approve_reject_eof_auto_and_unknown() -> None:
             )
         ]
     }
+    high_risk_interrupt = {
+        "__interrupt__": [
+            SimpleNamespace(
+                value={
+                    "kind": "high_risk_approval",
+                    "issue_number": 7,
+                    "issue_title": "Auth tweak",
+                    "pr_number": 99,
+                    "pr_url": "https://github.com/DanielBallardP/project-assistant/pull/99",
+                    "risk_markdown": "**Risk Tier:** HIGH RISK",
+                }
+            )
+        ]
+    }
     thread_cfg = {"configurable": {"thread_id": "issue-7"}}
 
     g_yes = _FakeInterruptGraph()
-    res_yes = _handle_interrupts(
+    res_yes, paused_yes = _handle_interrupts(
         g_yes,
-        interrupt_payload,
+        spec_interrupt,
         thread_config=thread_cfg,
+        thread_id="issue-7",
         auto_approve_spec=False,
+        no_wait=False,
         input_fn=lambda _: "yes",
         output_fn=lambda _: None,
     )
+    assert paused_yes is False
     assert res_yes["status"] == "pr_opened"
     assert g_yes.resumed == [True]
 
@@ -119,38 +141,89 @@ def test_cli_handle_interrupts_approve_reject_eof_auto_and_unknown() -> None:
     def _raise_eof(_: str) -> str:
         raise EOFError
 
-    res_eof = _handle_interrupts(
+    res_eof, paused_eof = _handle_interrupts(
         g_eof,
-        interrupt_payload,
+        spec_interrupt,
         thread_config=thread_cfg,
+        thread_id="issue-7",
         auto_approve_spec=False,
+        no_wait=False,
         input_fn=_raise_eof,
         output_fn=lambda _: None,
     )
+    assert paused_eof is False
     assert res_eof["status"] == "rejected"
     assert g_eof.resumed == [False]
 
     g_auto = _FakeInterruptGraph()
-    res_auto = _handle_interrupts(
+    res_auto, paused_auto = _handle_interrupts(
         g_auto,
-        interrupt_payload,
+        spec_interrupt,
         thread_config=thread_cfg,
+        thread_id="issue-7",
         auto_approve_spec=True,
+        no_wait=False,
         input_fn=lambda _: pytest.fail("input_fn should not be called"),
         output_fn=lambda _: None,
     )
+    assert paused_auto is False
     assert res_auto["status"] == "pr_opened"
     assert g_auto.resumed == [True]
 
+    # Critical safety invariant: --auto-approve-spec NEVER bypasses Stage 5 HIGH RISK
+    g_hr = _FakeInterruptGraph()
+    hr_prompts: list[str] = []
+
+    def _hr_input(prompt: str) -> str:
+        hr_prompts.append(prompt)
+        return "y"
+
+    res_hr, paused_hr = _handle_interrupts(
+        g_hr,
+        high_risk_interrupt,
+        thread_config=thread_cfg,
+        thread_id="issue-7",
+        auto_approve_spec=True,
+        no_wait=False,
+        input_fn=_hr_input,
+        output_fn=lambda _: None,
+    )
+    assert paused_hr is False
+    assert res_hr["status"] == "pr_opened"
+    assert g_hr.resumed == [True]
+    assert len(hr_prompts) == 1
+    assert "HIGH RISK" in hr_prompts[0]
+
+    # --no-wait exits cleanly without invoking resume and prints resume instructions
+    g_nw = _FakeInterruptGraph()
+    nw_out: list[str] = []
+    res_nw, paused_nw = _handle_interrupts(
+        g_nw,
+        high_risk_interrupt,
+        thread_config=thread_cfg,
+        thread_id="issue-7",
+        auto_approve_spec=True,
+        no_wait=True,
+        input_fn=lambda _: pytest.fail("input_fn should not be called with --no-wait"),
+        output_fn=nw_out.append,
+    )
+    assert paused_nw is True
+    assert res_nw is high_risk_interrupt
+    assert g_nw.resumed == []
+    assert any("factory resume --thread issue-7 --approve" in ln for ln in nw_out)
+
     g_unknown = _FakeInterruptGraph()
-    res_unknown = _handle_interrupts(
+    res_unknown, paused_unknown = _handle_interrupts(
         g_unknown,
         {"__interrupt__": [SimpleNamespace(value={"kind": "something_else"})]},
         thread_config=thread_cfg,
+        thread_id="issue-7",
         auto_approve_spec=True,
+        no_wait=False,
         input_fn=lambda _: "y",
         output_fn=lambda _: None,
     )
+    assert paused_unknown is False
     assert res_unknown["status"] == "rejected"
     assert g_unknown.resumed == [False]
 
@@ -220,10 +293,196 @@ def test_cli_run_dry_run_preserves_worktree_and_prints_path(
 
     audit_file = tmp_path / "ws" / "factory_runs.jsonl"
     assert audit_file.exists()
+    assert (tmp_path / "ws" / "checkpoints.sqlite3").exists()
     record = json.loads(audit_file.read_text(encoding="utf-8").splitlines()[0])
     assert record["issue_number"] == 42
     assert record["status"] == "pr_opened"
     assert record["total_input_tokens"] == 1000
+
+
+def test_cli_run_no_wait_pauses_cleanly_without_writing_audit_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "policy.yaml"
+    cfg.write_text("placeholder", encoding="utf-8")
+    monkeypatch.setattr(cli_module, "load_repo_policy", lambda _: _sample_policy())
+    monkeypatch.setattr(
+        cli_module,
+        "RuntimeSettings",
+        lambda: RuntimeSettings(
+            github_token="ghp_ok",
+            workspace_dir=tmp_path / "ws",
+            _env_file=None,
+        ),
+    )
+    monkeypatch.setattr(cli_module, "build_chat_model", lambda _: object())
+    monkeypatch.setattr(cli_module, "DockerCommandRunner", lambda _: object())
+    monkeypatch.setattr(cli_module, "DockerPlaywrightProbe", lambda _: object())
+
+    class _DummyGH:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_DummyGH":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+    class _PausingGraph:
+        def invoke(self, state: Any, *, config: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "__interrupt__": [
+                    SimpleNamespace(
+                        value={
+                            "kind": "high_risk_approval",
+                            "issue_number": 42,
+                            "issue_title": "Auth change",
+                            "pr_url": "https://github.com/DanielBallardP/project-assistant/pull/99",
+                            "risk_markdown": "**Risk Tier:** HIGH RISK",
+                        }
+                    )
+                ]
+            }
+
+    monkeypatch.setattr(cli_module, "RestGitHubClient", _DummyGH)
+    monkeypatch.setattr(
+        cli_module, "build_factory_graph", lambda deps, **kw: _PausingGraph()
+    )
+
+    output: list[str] = []
+    code = main(
+        ["run", "--issue", "42", "--config", str(cfg), "--no-wait"],
+        output_fn=output.append,
+    )
+    assert code == 0
+    assert any("factory resume --thread issue-42 --approve" in ln for ln in output)
+    assert not (tmp_path / "ws" / "factory_runs.jsonl").exists()
+
+
+def test_cli_resume_handles_missing_db_non_paused_approve_and_reject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "policy.yaml"
+    cfg.write_text("placeholder", encoding="utf-8")
+    ws_dir = tmp_path / "ws"
+    monkeypatch.setattr(cli_module, "load_repo_policy", lambda _: _sample_policy())
+    monkeypatch.setattr(
+        cli_module,
+        "RuntimeSettings",
+        lambda: RuntimeSettings(
+            github_token="ghp_ok",
+            workspace_dir=ws_dir,
+            _env_file=None,
+        ),
+    )
+    monkeypatch.setattr(cli_module, "build_chat_model", lambda _: object())
+    monkeypatch.setattr(cli_module, "DockerCommandRunner", lambda _: object())
+    monkeypatch.setattr(cli_module, "DockerPlaywrightProbe", lambda _: object())
+
+    class _DummyGH:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_DummyGH":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+    monkeypatch.setattr(cli_module, "RestGitHubClient", _DummyGH)
+
+    # 1. Missing SQLite DB -> exit 1
+    out_missing: list[str] = []
+    assert (
+        main(
+            ["resume", "--thread", "issue-42", "--approve", "--config", str(cfg)],
+            output_fn=out_missing.append,
+        )
+        == 1
+    )
+    assert any("No checkpoint database found" in ln for ln in out_missing)
+
+    # Create DB file so subsequent cases reach graph.get_state()
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    (ws_dir / "checkpoints.sqlite3").touch()
+
+    # 2. Thread has no pending interrupt -> exit 1
+    class _IdleGraph:
+        def get_state(self, config: dict[str, Any]) -> Any:
+            return SimpleNamespace(next=())
+
+    monkeypatch.setattr(
+        cli_module, "build_factory_graph", lambda deps, **kw: _IdleGraph()
+    )
+    out_idle: list[str] = []
+    assert (
+        main(
+            ["resume", "--thread", "issue-42", "--approve", "--config", str(cfg)],
+            output_fn=out_idle.append,
+        )
+        == 1
+    )
+    assert any("no pending HITL interrupt" in ln for ln in out_idle)
+
+    # 3. Resume --approve -> exit 0, prints PR URL & writes audit log
+    class _ResumableGraph:
+        def __init__(self) -> None:
+            self.resumed_values: list[Any] = []
+
+        def get_state(self, config: dict[str, Any]) -> Any:
+            return SimpleNamespace(next=("hitl_approval",))
+
+        def invoke(
+            self, cmd: Command[Any], *, config: dict[str, Any]
+        ) -> dict[str, Any]:
+            self.resumed_values.append(cmd.resume)
+            if cmd.resume is True:
+                return {
+                    "issue_number": 42,
+                    "status": "pr_opened",
+                    "pr": PullRequestResult(
+                        number=99,
+                        url="https://github.com/DanielBallardP/project-assistant/pull/99",
+                        branch="factory/issue-42-auth",
+                        draft=False,
+                        node_id="PR_99",
+                    ),
+                    "risk_decision": RiskDecision(
+                        tier="high",
+                        decided_by="deterministic_policy",
+                        reasons=["Touches auth.py"],
+                        auto_merge_eligible=False,
+                    ),
+                }
+            return {
+                "issue_number": 42,
+                "status": "rejected",
+                "error": "High-risk PR rejected during human sign-off.",
+            }
+
+    resumable = _ResumableGraph()
+    monkeypatch.setattr(cli_module, "build_factory_graph", lambda deps, **kw: resumable)
+
+    out_ok: list[str] = []
+    code_ok = main(
+        ["resume", "--thread", "issue-42", "--approve", "--config", str(cfg)],
+        output_fn=out_ok.append,
+    )
+    assert code_ok == 0
+    assert resumable.resumed_values == [True]
+    assert any("PR opened: https://github.com" in ln for ln in out_ok)
+    assert not any("[Auto-Merge enabled]" in ln for ln in out_ok)
+
+    # 4. Resume --reject -> exit 2
+    out_rej: list[str] = []
+    code_rej = main(
+        ["resume", "--thread", "issue-42", "--reject", "--config", str(cfg)],
+        output_fn=out_rej.append,
+    )
+    assert code_rej == 2
+    assert resumable.resumed_values == [True, False]
+    assert any("Rejected: High-risk PR rejected" in ln for ln in out_rej)
 
 
 def test_cli_doctor_reports_ok_and_missing_dependencies(
