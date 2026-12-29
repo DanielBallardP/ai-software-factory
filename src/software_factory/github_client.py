@@ -6,7 +6,8 @@ CLI runs and webhooks, and all network interactions are testable offline via
 httpx.MockTransport.
 """
 
-from typing import Any, Protocol
+from collections.abc import Sequence
+from typing import Any, Literal, Protocol
 
 import httpx
 
@@ -15,6 +16,25 @@ from software_factory.state import IssueInput, PullRequestResult
 
 GITHUB_API_VERSION = "2022-11-28"
 _MAX_EVENT_PAGES = 10
+
+
+MergeMethod = Literal["SQUASH", "MERGE", "REBASE"]
+_VALID_MERGE_METHODS = frozenset({"SQUASH", "MERGE", "REBASE"})
+
+_ENABLE_AUTO_MERGE_MUTATION = """
+mutation EnableAutoMerge($pullRequestId: ID!, $mergeMethod: PullRequestMergeMethod!) {
+  enablePullRequestAutoMerge(
+    input: { pullRequestId: $pullRequestId, mergeMethod: $mergeMethod }
+  ) {
+    pullRequest {
+      number
+      autoMergeRequest {
+        enabledAt
+      }
+    }
+  }
+}
+""".strip()
 
 
 class IntakeRejectedError(Exception):
@@ -61,6 +81,17 @@ class GitHubClient(Protocol):
         base: str,
         draft: bool = True,
     ) -> PullRequestResult: ...
+
+    def add_labels(self, issue_number: int, labels: Sequence[str]) -> None: ...
+
+    def request_reviewers(self, pr_number: int, reviewers: Sequence[str]) -> None: ...
+
+    def enable_auto_merge(
+        self,
+        pr_node_id: str,
+        *,
+        merge_method: MergeMethod = "SQUASH",
+    ) -> None: ...
 
 
 def fetch_authorized_issue(
@@ -287,12 +318,99 @@ class RestGitHubClient:
         ):
             raise GitHubClientError("Unexpected pull request response payload")
 
+        raw_node_id = data.get("node_id")
+        node_id = (
+            raw_node_id.strip()
+            if isinstance(raw_node_id, str) and raw_node_id.strip()
+            else None
+        )
+
         return PullRequestResult(
             number=data["number"],
             url=data["html_url"],
             branch=head,
             draft=bool(data.get("draft", draft)),
+            node_id=node_id,
         )
+
+    def add_labels(self, issue_number: int, labels: Sequence[str]) -> None:
+        """Apply one or more labels to a GitHub issue or pull request."""
+        if issue_number < 1:
+            raise ValueError("issue_number must be at least 1")
+        cleaned = [label.strip() for label in labels if label.strip()]
+        if not cleaned:
+            raise ValueError("labels must contain at least one non-empty label")
+
+        self._request(
+            "POST",
+            self._repo_path(f"issues/{issue_number}/labels"),
+            json={"labels": cleaned},
+        )
+
+    def request_reviewers(self, pr_number: int, reviewers: Sequence[str]) -> None:
+        """Request GitHub PR review from one or more user logins."""
+        if pr_number < 1:
+            raise ValueError("pr_number must be at least 1")
+        cleaned = [login.strip() for login in reviewers if login.strip()]
+        if not cleaned:
+            raise ValueError("reviewers must contain at least one non-empty login")
+
+        self._request(
+            "POST",
+            self._repo_path(f"pulls/{pr_number}/requested_reviewers"),
+            json={"reviewers": cleaned},
+        )
+
+    def enable_auto_merge(
+        self,
+        pr_node_id: str,
+        *,
+        merge_method: MergeMethod = "SQUASH",
+    ) -> None:
+        """Enable GitHub Auto-Merge on a non-draft PR via GraphQL mutation."""
+        cleaned_id = pr_node_id.strip()
+        if not cleaned_id:
+            raise ValueError("pr_node_id must be non-empty")
+        if merge_method not in _VALID_MERGE_METHODS:
+            raise ValueError(
+                f"Unsupported merge_method {merge_method!r}; "
+                "expected 'SQUASH', 'MERGE', or 'REBASE'"
+            )
+
+        payload = self._request(
+            "POST",
+            "/graphql",
+            json={
+                "query": _ENABLE_AUTO_MERGE_MUTATION,
+                "variables": {
+                    "pullRequestId": cleaned_id,
+                    "mergeMethod": merge_method,
+                },
+            },
+        )
+        if not isinstance(payload, dict):
+            raise GitHubClientError("Unexpected GraphQL response payload")
+
+        errors = payload.get("errors")
+        if isinstance(errors, list) and errors:
+            messages = [
+                str(err.get("message", err)) if isinstance(err, dict) else str(err)
+                for err in errors
+            ]
+            raise GitHubClientError(
+                "GitHub GraphQL enablePullRequestAutoMerge failed: "
+                + "; ".join(messages)
+            )
+
+        data = payload.get("data")
+        mutation = (
+            data.get("enablePullRequestAutoMerge") if isinstance(data, dict) else None
+        )
+        pr_data = mutation.get("pullRequest") if isinstance(mutation, dict) else None
+        if not isinstance(pr_data, dict):
+            raise GitHubClientError(
+                "GitHub GraphQL enablePullRequestAutoMerge returned no pullRequest"
+            )
 
 
 def _extract_error_message(response: httpx.Response) -> str:
