@@ -123,6 +123,7 @@ class PullRequestResult(BaseModel):
     url: str = Field(min_length=1)
     branch: str = Field(min_length=1)
     draft: bool = True
+    node_id: str | None = None
 
 
 ReviewerKind = Literal["security", "code_quality", "ui_ux"]
@@ -271,6 +272,35 @@ class RunCostReport(BaseModel):
         return round(sum(entry.cost_usd for entry in self.entries), 6)
 
 
+RiskTier = Literal["low", "high"]
+RiskDecider = Literal["deterministic_policy", "approver_agent"]
+
+
+class RiskDecision(BaseModel):
+    """Stage 5 fail-closed risk classification governing auto-merge vs HITL."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    tier: RiskTier
+    decided_by: RiskDecider
+    reasons: list[str] = Field(min_length=1)
+    auto_merge_eligible: bool = False
+
+    @model_validator(mode="after")
+    def validate_fail_closed_invariants(self) -> "RiskDecision":
+        self.reasons = [reason for reason in self.reasons if reason.strip()]
+        if not self.reasons:
+            raise ValueError("reasons must contain at least one non-empty entry")
+        if self.tier == "high" and self.auto_merge_eligible:
+            raise ValueError("HIGH RISK decisions can never be auto_merge_eligible")
+        if self.decided_by == "deterministic_policy" and self.auto_merge_eligible:
+            raise ValueError(
+                "deterministic_policy alone cannot authorize auto_merge; "
+                "approver_agent confirmation is required"
+            )
+        return self
+
+
 def _merge_cost_reports(
     existing: RunCostReport | None,
     update: RunCostReport | None,
@@ -315,6 +345,8 @@ class FactoryState(TypedDict, total=False):
     cost_report: Annotated[RunCostReport, _merge_cost_reports]
     rework_iteration: int
     pr: PullRequestResult
+    risk_decision: RiskDecision | None
+    hitl_approved: bool
     status: Literal[
         "intake",
         "needs_clarification",
@@ -322,6 +354,7 @@ class FactoryState(TypedDict, total=False):
         "gate_failed",
         "reviewing",
         "review_failed",
+        "awaiting_human_approval",
         "pr_opened",
         "escalated",
         "rejected",

@@ -8,6 +8,7 @@ from software_factory.state import (
     PullRequestResult,
     ReviewerOutput,
     ReviewFinding,
+    RiskDecision,
     RunCostReport,
     SpecDocument,
     StageUsage,
@@ -373,3 +374,48 @@ def test_visual_probe_report_and_cost_report_aggregation_and_round_trip() -> Non
     assert cost.total_latency_s == 7.625
     assert cost.total_cost_usd == 0.005
     assert RunCostReport.model_validate_json(cost.model_dump_json()) == cost
+
+
+# --- Slice 3 Stage 5 RiskDecision invariants ---
+
+
+def test_risk_decision_enforces_fail_closed_auto_merge_invariants() -> None:
+    candidate = RiskDecision(
+        tier="low",
+        decided_by="deterministic_policy",
+        reasons=["  Within thresholds  ", "   "],
+        auto_merge_eligible=False,
+    )
+    assert candidate.reasons == ["Within thresholds"]
+
+    approved = RiskDecision(
+        tier="low",
+        decided_by="approver_agent",
+        reasons=["Confirmed isolated utility change with strong unit tests."],
+        auto_merge_eligible=True,
+    )
+    assert RiskDecision.model_validate_json(approved.model_dump_json()) == approved
+
+    with pytest.raises(ValidationError, match="HIGH RISK"):
+        RiskDecision(
+            tier="high",
+            decided_by="approver_agent",
+            reasons=["Touches auth.py"],
+            auto_merge_eligible=True,
+        )
+
+    with pytest.raises(ValidationError, match="deterministic_policy"):
+        RiskDecision(
+            tier="low",
+            decided_by="deterministic_policy",
+            reasons=["Small diff"],
+            auto_merge_eligible=True,
+        )
+
+    with pytest.raises(ValidationError, match="reasons"):
+        RiskDecision(
+            tier="high",
+            decided_by="deterministic_policy",
+            reasons=["   "],
+            auto_merge_eligible=False,
+        )
