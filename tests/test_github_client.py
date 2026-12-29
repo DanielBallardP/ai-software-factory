@@ -290,6 +290,7 @@ def test_create_pull_request_defaults_to_draft_and_parses_result() -> None:
                 "number": 15,
                 "html_url": "https://github.com/DanielBallardP/project-assistant/pull/15",
                 "draft": True,
+                "node_id": "PR_kwDO_test123",
             },
         )
 
@@ -314,6 +315,7 @@ def test_create_pull_request_defaults_to_draft_and_parses_result() -> None:
         url="https://github.com/DanielBallardP/project-assistant/pull/15",
         branch="factory/issue-42-benchmark",
         draft=True,
+        node_id="PR_kwDO_test123",
     )
 
 
@@ -368,6 +370,17 @@ class FakeGitHubClient:
             number=1, url="https://github.com/o/r/pull/1", branch=head, draft=draft
         )
 
+    def add_labels(self, issue_number: int, labels: list[str]) -> None:
+        pass
+
+    def request_reviewers(self, pr_number: int, reviewers: list[str]) -> None:
+        pass
+
+    def enable_auto_merge(
+        self, pr_node_id: str, *, merge_method: str = "SQUASH"
+    ) -> None:
+        pass
+
 
 def test_fetch_authorized_issue_end_to_end() -> None:
     policy = _make_policy()
@@ -379,3 +392,129 @@ def test_fetch_authorized_issue_end_to_end() -> None:
     unauthorized_issue = _make_issue(trigger_actor="intruder")
     with pytest.raises(IntakeRejectedError, match="not authorized"):
         fetch_authorized_issue(FakeGitHubClient(unauthorized_issue), 42, policy)
+
+
+# --- Stage 5 delivery helpers (labels, reviewers, GraphQL auto-merge) ---
+
+
+def test_add_labels_and_request_reviewers_send_expected_payloads() -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(
+            {
+                "method": request.method,
+                "path": request.url.path,
+                "body": json.loads(request.content),
+            }
+        )
+        return httpx.Response(200, json={"ok": True})
+
+    with RestGitHubClient(
+        owner="DanielBallardP",
+        repo="project-assistant",
+        token="tok",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        client.add_labels(15, ["  needs-human-approval  ", "   "])
+        client.request_reviewers(15, ["  DanielBallardP  "])
+
+        with pytest.raises(ValueError, match="issue_number"):
+            client.add_labels(0, ["x"])
+        with pytest.raises(ValueError, match="labels"):
+            client.add_labels(15, ["   "])
+        with pytest.raises(ValueError, match="pr_number"):
+            client.request_reviewers(0, ["DanielBallardP"])
+        with pytest.raises(ValueError, match="reviewers"):
+            client.request_reviewers(15, ["  "])
+
+    assert captured == [
+        {
+            "method": "POST",
+            "path": "/repos/DanielBallardP/project-assistant/issues/15/labels",
+            "body": {"labels": ["needs-human-approval"]},
+        },
+        {
+            "method": "POST",
+            "path": (
+                "/repos/DanielBallardP/project-assistant/pulls/15/requested_reviewers"
+            ),
+            "body": {"reviewers": ["DanielBallardP"]},
+        },
+    ]
+
+
+def test_enable_auto_merge_graphql_happy_path_and_errors() -> None:
+    captured: dict[str, Any] = {}
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        captured["path"] = request.url.path
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "enablePullRequestAutoMerge": {
+                        "pullRequest": {
+                            "number": 15,
+                            "autoMergeRequest": {"enabledAt": "2026-12-29T14:00:00Z"},
+                        }
+                    }
+                }
+            },
+        )
+
+    with RestGitHubClient(
+        owner="DanielBallardP",
+        repo="project-assistant",
+        token="tok",
+        transport=httpx.MockTransport(ok_handler),
+    ) as client:
+        client.enable_auto_merge("  PR_kwDO_test123  ", merge_method="SQUASH")
+
+        with pytest.raises(ValueError, match="pr_node_id"):
+            client.enable_auto_merge("   ")
+        with pytest.raises(ValueError, match="merge_method"):
+            client.enable_auto_merge("PR_123", merge_method="FAST_FORWARD")  # type: ignore[arg-type]
+
+    assert captured["path"] == "/graphql"
+    assert captured["body"]["variables"] == {
+        "pullRequestId": "PR_kwDO_test123",
+        "mergeMethod": "SQUASH",
+    }
+
+    # GraphQL HTTP 200 with errors array must fail closed
+    def gql_error_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": {"enablePullRequestAutoMerge": None},
+                "errors": [{"message": "Pull request auto merge is not allowed"}],
+            },
+        )
+
+    with (
+        RestGitHubClient(
+            owner="DanielBallardP",
+            repo="project-assistant",
+            token="tok",
+            transport=httpx.MockTransport(gql_error_handler),
+        ) as client,
+        pytest.raises(GitHubClientError, match="auto merge is not allowed"),
+    ):
+        client.enable_auto_merge("PR_123")
+
+    # GraphQL HTTP 200 with missing pullRequest payload must also fail closed
+    def empty_data_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": {"enablePullRequestAutoMerge": {}}})
+
+    with (
+        RestGitHubClient(
+            owner="DanielBallardP",
+            repo="project-assistant",
+            token="tok",
+            transport=httpx.MockTransport(empty_data_handler),
+        ) as client,
+        pytest.raises(GitHubClientError, match="returned no pullRequest"),
+    ):
+        client.enable_auto_merge("PR_123")
