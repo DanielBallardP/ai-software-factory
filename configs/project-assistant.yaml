@@ -26,7 +26,9 @@ sandbox:
 
 deterministic_gate:
   commands:
-    - "uv run ruff check ."
+    # Ignore EXE002 (missing shebang on +x files): Windows Docker Desktop NTFS
+    # bind mounts expose all files as 0777 inside Linux containers.
+    - "uv run ruff check --ignore EXE002 ."
     - "uv run ruff format --check ."
     - "uv run pytest -v"
   enable_gitleaks: true

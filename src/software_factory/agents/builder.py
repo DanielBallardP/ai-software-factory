@@ -31,6 +31,8 @@ from software_factory.visual_probe import extract_changed_files
 
 _DEFAULT_MAX_STEPS = 25
 _DEFAULT_COMMAND_TIMEOUT_S = 120
+_READONLY_TOOL_NAMES = frozenset({"list_files", "read_file", "search_code", "git_log"})
+_CONSECUTIVE_SEARCH_WARN_THRESHOLD = 6
 
 _ISSUE_OPEN_TAG = "<untrusted_github_issue>"
 _ISSUE_CLOSE_TAG = "</untrusted_github_issue>"
@@ -345,6 +347,9 @@ def run_builder(
         ),
     ]
 
+    seen_readonly: dict[str, int] = {}
+    consecutive_searches = 0
+
     for step in range(1, max_steps + 1):
         try:
             response = tool_model.invoke(messages)
@@ -391,8 +396,40 @@ def run_builder(
                 tools_by_name,
                 fallback_id=f"call-{step}-{idx}",
             )
-            messages.append(tool_msg)
             name = str(tool_call.get("name") or "unknown")
+            if name in _READONLY_TOOL_NAMES:
+                sig = (
+                    f"{name}:"
+                    f"{json.dumps(tool_call.get('args'), sort_keys=True, default=str)}"
+                )
+                seen_readonly[sig] = seen_readonly.get(sig, 0) + 1
+                consecutive_searches = (
+                    consecutive_searches + 1 if name == "search_code" else 0
+                )
+                warning = ""
+                if seen_readonly[sig] >= 2:
+                    warning = (
+                        "\n\n[Loop guard: You already ran this exact read-only call "
+                        "without modifying any files. Stop repeating reads/searches "
+                        "and implement the spec with write_file/edit_file.]"
+                    )
+                elif consecutive_searches >= _CONSECUTIVE_SEARCH_WARN_THRESHOLD:
+                    warning = (
+                        "\n\n[Loop guard: You have run many consecutive search_code "
+                        "calls without making edits. Stop searching and proceed to "
+                        "implementing the spec with write_file/edit_file.]"
+                    )
+                if warning:
+                    tool_msg = ToolMessage(
+                        content=f"{tool_msg.content}{warning}",
+                        tool_call_id=tool_msg.tool_call_id,
+                        name=tool_msg.name,
+                    )
+            else:
+                seen_readonly.clear()
+                consecutive_searches = 0
+
+            messages.append(tool_msg)
             summary = _summarize_tool_call(name, tool_call.get("args"))
             result_preview = _first_line_preview(str(tool_msg.content))
             if progress_fn is not None:

@@ -512,3 +512,73 @@ def test_format_builder_prompt_includes_worktree_progress_on_rework() -> None:
     assert "&lt;/worktree_progress&gt;" in rework
     assert "Batch independent tool calls" in builder_module.BUILDER_SYSTEM_PROMPT
     assert "live external API keys" in builder_module.BUILDER_SYSTEM_PROMPT
+
+
+def test_run_builder_loop_guard_warns_on_repeated_readonly_calls_and_resets_after_edit(
+    worktree: Path,
+) -> None:
+    runner = FakeCommandRunner([])
+    model = FakeBuilderChatModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "search_code",
+                        "args": {"query": "DN", "path": "src"},
+                        "id": "s1",
+                    }
+                ],
+            ),
+            # Exact repeat without any intervening edit -> triggers loop guard
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "search_code",
+                        "args": {"query": "DN", "path": "src"},
+                        "id": "s2",
+                    }
+                ],
+            ),
+            # Edit resets read-only repeat tracking
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": "src/new.py", "content": "X = 1\n"},
+                        "id": "w1",
+                    }
+                ],
+            ),
+            # Re-running the same search after an edit must NOT trigger loop guard
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "search_code",
+                        "args": {"query": "DN", "path": "src"},
+                        "id": "s3",
+                    }
+                ],
+            ),
+            AIMessage(content="Finished."),
+        ]
+    )
+
+    result = run_builder(
+        issue=_make_issue(),
+        spec=_ready_spec(),
+        worktree_root=worktree,
+        runner=runner,
+        model=model,
+        max_steps=10,
+    )
+
+    assert result.hit_step_limit is False
+    final_messages = model.calls_history[-1]
+    tool_msgs = [m for m in final_messages if m.type == "tool"]
+    assert "[Loop guard:" not in str(tool_msgs[0].content)
+    assert "[Loop guard:" in str(tool_msgs[1].content)
+    assert "[Loop guard:" not in str(tool_msgs[3].content)
