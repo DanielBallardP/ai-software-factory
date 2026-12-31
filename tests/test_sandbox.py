@@ -382,12 +382,12 @@ def test_push_branch_disables_credential_helper_and_redacts_token_on_error(
     with pytest.raises(SandboxError) as exc_info:
         manager.push_branch(git_repo, "factory/issue-1", token=secret_token)
 
-    # First call best-effort fetches existing remote branch; second pushes with lease
+    # First call queries live remote tip via ls-remote; second pushes with lease
     assert len(captured_cmds) == 2
-    fetch_cmd, push_cmd = captured_cmds
-    assert "fetch" in fetch_cmd
+    ls_cmd, push_cmd = captured_cmds
+    assert "ls-remote" in ls_cmd
     assert push_cmd[:3] == ["git", "-c", "credential.helper="]
-    assert "push" in push_cmd
+    assert "--force-with-lease=refs/heads/factory/issue-1:" in push_cmd
     assert captured_env.get("GIT_TERMINAL_PROMPT") == "0"
 
     error_text = str(exc_info.value)
@@ -396,10 +396,10 @@ def test_push_branch_disables_credential_helper_and_redacts_token_on_error(
     assert "***" in error_text
 
 
-def test_push_branch_overwrites_existing_unfetched_remote_branch_without_stale_info(
+def test_push_branch_handles_existing_and_deleted_remote_branches_without_stale_info(
     tmp_path: Path,
 ) -> None:
-    """Re-running an issue whose remote branch already exists must not fail stale."""
+    """Pushing must work for both existing remote branches and stale deleted refs."""
     origin = tmp_path / "origin.git"
     origin.mkdir()
     _git(origin, "init", "--bare", "-b", "main")
@@ -414,14 +414,13 @@ def test_push_branch_overwrites_existing_unfetched_remote_branch_without_stale_i
     _git(seed, "commit", "-m", "initial")
     _git(seed, "push", "-u", "origin", "main")
 
-    # Pre-create an existing remote factory branch from a prior run
+    # Case 1: Pre-existing remote factory branch never fetched by local base clone
     _git(seed, "checkout", "-b", "factory/issue-1-retest")
     (seed / "app.py").write_text("V = 2\n", encoding="utf-8")
     _git(seed, "add", "app.py")
     _git(seed, "commit", "-m", "prior attempt")
     _git(seed, "push", "origin", "factory/issue-1-retest")
 
-    # Fresh clone synced only to main (no local remote-tracking ref for issue-1 branch)
     base_repo = tmp_path / "base"
     manager = WorktreeManager(base_repo, tmp_path / "worktrees")
     manager.ensure_base_clone(str(origin), default_branch="main")
@@ -430,9 +429,16 @@ def test_push_branch_overwrites_existing_unfetched_remote_branch_without_stale_i
 
     wt = manager.create_worktree(1, "retest", base_ref="origin/main")
     (wt.path / "app.py").write_text("V = 3\n", encoding="utf-8")
-    assert manager.commit_all(wt.path, "feat: new attempt") is True
+    assert manager.commit_all(wt.path, "feat: overwrite existing remote") is True
+    manager.push_branch(wt.path, wt.branch)
 
-    # Must fetch remote branch ref and push cleanly without `(stale info)`
+    # Case 2: Remote branch is deleted on origin while a stale local tracking ref
+    # `refs/remotes/origin/factory/issue-1-retest` still exists locally.
+    _git(base_repo, "fetch", "origin", "factory/issue-1-retest")
+    _git(seed, "push", "origin", "--delete", "factory/issue-1-retest")
+
+    (wt.path / "app.py").write_text("V = 4\n", encoding="utf-8")
+    assert manager.commit_all(wt.path, "feat: recreate after remote delete") is True
     manager.push_branch(wt.path, wt.branch)
     manager.remove_worktree(wt.path)
 
