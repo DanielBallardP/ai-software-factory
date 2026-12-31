@@ -27,6 +27,7 @@ from software_factory.observability import StageMeter
 from software_factory.sandbox import CommandRunner
 from software_factory.state import IssueInput, SpecDocument, StageUsage
 from software_factory.tools import build_builder_tools
+from software_factory.visual_probe import extract_changed_files
 
 _DEFAULT_MAX_STEPS = 25
 _DEFAULT_COMMAND_TIMEOUT_S = 120
@@ -35,8 +36,10 @@ _ISSUE_OPEN_TAG = "<untrusted_github_issue>"
 _ISSUE_CLOSE_TAG = "</untrusted_github_issue>"
 _FEEDBACK_OPEN_TAG = "<rework_feedback>"
 _FEEDBACK_CLOSE_TAG = "</rework_feedback>"
+_PROGRESS_OPEN_TAG = "<worktree_progress>"
+_PROGRESS_CLOSE_TAG = "</worktree_progress>"
 _DELIMITER_TAG_RE = re.compile(
-    r"</?(?:untrusted_github_issue|rework_feedback)>",
+    r"</?(?:untrusted_github_issue|rework_feedback|worktree_progress)>",
     re.IGNORECASE,
 )
 
@@ -53,19 +56,25 @@ Security & engineering rules:
    unrelated files.
 2. Follow the approved specification strictly. Prefer surgical `edit_file` changes over
    rewriting whole files; use `write_file` for new files.
-3. Always add or update tests matching the Test Plan and run linters/tests via
+3. Batch independent tool calls in a single turn whenever possible (e.g., read multiple
+   files or apply independent edits in parallel) to conserve your step budget.
+4. Always add or update tests matching the Test Plan and run linters/tests via
    `run_command` before finishing.
-4. `run_command` executes offline (`--network=none`). If you add or update packages in
+5. `run_command` executes offline (`--network=none`). If you add or update packages in
    `pyproject.toml` and the `sync_dependencies` tool is available, call
    `sync_dependencies` ONCE after editing `pyproject.toml` to install them into the
-   sandbox virtualenv — never try to download packages via `run_command`.
-5. Keep changes tightly scoped to the specification — no unrelated refactoring or
+   sandbox virtualenv — never try to download packages via `run_command`. Do NOT stall
+   trying to run scripts that require live external API keys or internet access inside
+   the offline sandbox; implement and unit-test them offline and note any live-only
+   benchmark step in your summary/docs.
+6. Keep changes tightly scoped to the specification — no unrelated refactoring or
    leftover debug files.
-6. Never touch `.git` metadata or run `git commit` / `git push`; the trusted host
+7. Never touch `.git` metadata or run `git commit` / `git push`; the trusted host
    orchestrator handles all Git commits, pushes, and PR creation after verification.
-7. When {_FEEDBACK_OPEN_TAG} ... {_FEEDBACK_CLOSE_TAG} is provided, inspect the current
-   worktree state and fix every reported failure rather than starting over.
-8. When implementation and local checks are complete, stop calling tools and respond
+8. When {_PROGRESS_OPEN_TAG} or {_FEEDBACK_OPEN_TAG} is provided, DO NOT re-read files
+   you already finished unless they failed checks — continue directly from the
+   remaining untouched spec files and reported failures.
+9. When implementation and local checks are complete, stop calling tools and respond
    with a concise summary of what you changed and which checks you ran.
 """
 
@@ -101,13 +110,44 @@ def _sanitize_delimiters(text: str) -> str:
     )
 
 
+def _normalize_rel_path(path: str) -> str:
+    cleaned = path.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
+def _format_worktree_progress(spec: SpecDocument, existing_diff: str) -> str:
+    changed = [
+        _normalize_rel_path(p)
+        for p in extract_changed_files(existing_diff)
+        if p.strip()
+    ]
+    changed_set = set(changed)
+    planned = [_normalize_rel_path(p) for p in spec.affected_files if p.strip()]
+    remaining = [p for p in planned if p not in changed_set]
+
+    changed_str = ", ".join(changed) if changed else "(none)"
+    lines = [f"Already modified in worktree ({len(changed)}): {changed_str}"]
+    if planned:
+        if remaining:
+            lines.append(
+                f"Planned spec affected_files NOT yet modified ({len(remaining)}): "
+                f"{', '.join(remaining)}"
+            )
+        else:
+            lines.append("Planned spec affected_files NOT yet modified (0): none")
+    return "\n".join(lines)
+
+
 def format_builder_prompt(
     issue: IssueInput,
     spec: SpecDocument,
     *,
     feedback: str | None = None,
+    existing_diff: str | None = None,
 ) -> str:
-    """Build the Builder user message from the approved spec, issue, and feedback."""
+    """Build the Builder user message from spec, issue, worktree state & feedback."""
     if spec.status != "ready":
         raise ValueError("format_builder_prompt requires a 'ready' SpecDocument")
 
@@ -136,6 +176,18 @@ def format_builder_prompt(
             f"{_ISSUE_CLOSE_TAG}"
         ),
     ]
+
+    if existing_diff and existing_diff.strip():
+        safe_progress = _sanitize_delimiters(
+            _format_worktree_progress(spec, existing_diff)
+        )
+        sections.append(
+            "Current worktree progress from previous attempt(s) — continue from this "
+            "state instead of re-reading already completed files:\n"
+            f"{_PROGRESS_OPEN_TAG}\n"
+            f"{safe_progress}\n"
+            f"{_PROGRESS_CLOSE_TAG}"
+        )
 
     if feedback and feedback.strip():
         safe_feedback = _sanitize_delimiters(feedback.strip())
@@ -259,6 +311,7 @@ def run_builder(
     command_timeout_s: int = _DEFAULT_COMMAND_TIMEOUT_S,
     allow_dependency_install: bool = False,
     feedback: str | None = None,
+    existing_diff: str | None = None,
     progress_fn: Callable[[str], None] | None = None,
     trace_path: Path | None = None,
 ) -> BuilderResult:
@@ -282,7 +335,14 @@ def run_builder(
 
     messages: list[BaseMessage] = [
         SystemMessage(content=BUILDER_SYSTEM_PROMPT),
-        HumanMessage(content=format_builder_prompt(issue, spec, feedback=feedback)),
+        HumanMessage(
+            content=format_builder_prompt(
+                issue,
+                spec,
+                feedback=feedback,
+                existing_diff=existing_diff,
+            )
+        ),
     ]
 
     for step in range(1, max_steps + 1):

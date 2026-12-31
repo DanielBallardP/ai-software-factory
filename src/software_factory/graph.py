@@ -412,6 +412,7 @@ def build_factory_graph(
                 command_timeout_s=deps.policy.budgets.command_timeout_s,
                 allow_dependency_install=deps.policy.sandbox.allow_dependency_install,
                 feedback=feedback,
+                existing_diff=state.get("diff") or None,
                 progress_fn=deps.progress_fn,
                 trace_path=deps.trace_path,
             )

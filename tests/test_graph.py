@@ -1215,10 +1215,12 @@ def test_graph_builder_hit_step_limit_reworks_and_escalates_draft_pr(
     assert res["status"] == "escalated"
     assert res["rework_iteration"] == 1
     assert "hit max_steps" in res["error"]
-    # Second Builder attempt received step-limit rework feedback
+    # Second Builder attempt received step-limit rework feedback & worktree progress
     second_prompt = str(builder_model.calls[1][1].content)
     assert "<rework_feedback>" in second_prompt
     assert "hit max_steps" in second_prompt
+    assert "<worktree_progress>" in second_prompt
+    assert "Already modified in worktree (1): src/app.py" in second_prompt
     # Escalates cleanly to Draft PR without wasting Stage 4 reviewers or auto-merge
     assert review_model.invoked_roles == []
     assert gh.auto_merge_calls == []
