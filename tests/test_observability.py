@@ -38,6 +38,16 @@ def test_lookup_model_pricing_handles_prefix_stripping_and_longest_match() -> No
     assert lookup_model_pricing("   ") is None
     assert lookup_model_pricing("google/gemma-4-12b-qat") is None
 
+    helium = lookup_model_pricing("gemini-4-helium")
+    assert helium is not None
+    assert helium.input_per_1m_usd == 1.50
+    assert helium.output_per_1m_usd == 7.50
+
+    carbon = lookup_model_pricing("gemini-4-carbon")
+    assert carbon is not None
+    assert carbon.input_per_1m_usd == 4.00
+    assert carbon.output_per_1m_usd == 20.00
+
 
 def test_estimate_cost_usd_known_unknown_fallback_and_validation() -> None:
     cost, estimated = estimate_cost_usd(

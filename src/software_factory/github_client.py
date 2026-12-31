@@ -7,6 +7,7 @@ httpx.MockTransport.
 """
 
 from collections.abc import Sequence
+from contextlib import suppress
 from typing import Any, Literal, Protocol
 
 import httpx
@@ -31,6 +32,17 @@ mutation EnableAutoMerge($pullRequestId: ID!, $mergeMethod: PullRequestMergeMeth
       autoMergeRequest {
         enabledAt
       }
+    }
+  }
+}
+""".strip()
+
+_MARK_READY_FOR_REVIEW_MUTATION = """
+mutation MarkPullRequestReadyForReview($pullRequestId: ID!) {
+  markPullRequestReadyForReview(input: { pullRequestId: $pullRequestId }) {
+    pullRequest {
+      number
+      isDraft
     }
   }
 }
@@ -288,29 +300,13 @@ class RestGitHubClient:
             json={"body": body},
         )
 
-    def create_pull_request(
-        self,
+    @staticmethod
+    def _parse_pr_payload(
+        data: Any,
         *,
-        title: str,
-        body: str,
         head: str,
-        base: str,
-        draft: bool = True,
+        default_draft: bool,
     ) -> PullRequestResult:
-        if not title.strip() or not head.strip() or not base.strip():
-            raise ValueError("title, head, and base must be non-empty")
-
-        data = self._request(
-            "POST",
-            self._repo_path("pulls"),
-            json={
-                "title": title,
-                "body": body,
-                "head": head,
-                "base": base,
-                "draft": draft,
-            },
-        )
         if (
             not isinstance(data, dict)
             or not isinstance(data.get("number"), int)
@@ -324,14 +320,104 @@ class RestGitHubClient:
             if isinstance(raw_node_id, str) and raw_node_id.strip()
             else None
         )
-
         return PullRequestResult(
             number=data["number"],
             url=data["html_url"],
             branch=head,
-            draft=bool(data.get("draft", draft)),
+            draft=bool(data.get("draft", default_draft)),
             node_id=node_id,
         )
+
+    def _find_existing_open_pr(
+        self,
+        *,
+        head: str,
+        base: str,
+    ) -> dict[str, Any] | None:
+        head_filter = head if ":" in head else f"{self._owner}:{head}"
+        items = self._request(
+            "GET",
+            self._repo_path("pulls"),
+            params={
+                "state": "open",
+                "head": head_filter,
+                "base": base,
+                "per_page": 10,
+            },
+        )
+        if not isinstance(items, list):
+            return None
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get("number"), int):
+                return item
+        return None
+
+    def _mark_pr_ready_for_review(self, pr_node_id: str) -> bool:
+        """Best-effort GraphQL conversion of a Draft PR to ready-for-review."""
+        payload = self._request(
+            "POST",
+            "/graphql",
+            json={
+                "query": _MARK_READY_FOR_REVIEW_MUTATION,
+                "variables": {"pullRequestId": pr_node_id},
+            },
+        )
+        if not isinstance(payload, dict) or payload.get("errors"):
+            return False
+        data = payload.get("data")
+        mutation = (
+            data.get("markPullRequestReadyForReview")
+            if isinstance(data, dict)
+            else None
+        )
+        pr_data = mutation.get("pullRequest") if isinstance(mutation, dict) else None
+        return isinstance(pr_data, dict) and pr_data.get("isDraft") is False
+
+    def create_pull_request(
+        self,
+        *,
+        title: str,
+        body: str,
+        head: str,
+        base: str,
+        draft: bool = True,
+    ) -> PullRequestResult:
+        if not title.strip() or not head.strip() or not base.strip():
+            raise ValueError("title, head, and base must be non-empty")
+
+        try:
+            data = self._request(
+                "POST",
+                self._repo_path("pulls"),
+                json={
+                    "title": title,
+                    "body": body,
+                    "head": head,
+                    "base": base,
+                    "draft": draft,
+                },
+            )
+            return self._parse_pr_payload(data, head=head, default_draft=draft)
+        except GitHubClientError as exc:
+            if "HTTP 422" not in str(exc):
+                raise
+            existing = self._find_existing_open_pr(head=head, base=base)
+            if existing is None:
+                raise
+
+            updated = self._request(
+                "PATCH",
+                self._repo_path(f"pulls/{existing['number']}"),
+                json={"title": title, "body": body},
+            )
+            result = self._parse_pr_payload(
+                updated, head=head, default_draft=bool(existing.get("draft", draft))
+            )
+            if not draft and result.draft and result.node_id:
+                with suppress(GitHubClientError):
+                    if self._mark_pr_ready_for_review(result.node_id):
+                        result = result.model_copy(update={"draft": False})
+            return result
 
     def add_labels(self, issue_number: int, labels: Sequence[str]) -> None:
         """Apply one or more labels to a GitHub issue or pull request."""

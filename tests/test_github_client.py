@@ -319,6 +319,119 @@ def test_create_pull_request_defaults_to_draft_and_parses_result() -> None:
     )
 
 
+def test_create_pull_request_updates_existing_open_pr_on_422_and_marks_ready() -> None:
+    calls: list[tuple[str, str]] = []
+    patch_body: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.method == "POST" and request.url.path.endswith("/pulls"):
+            return httpx.Response(
+                422,
+                json={"message": "Validation Failed"},
+            )
+        if request.method == "GET" and request.url.path.endswith("/pulls"):
+            assert request.url.params["state"] == "open"
+            assert (
+                request.url.params["head"] == "DanielBallardP:factory/issue-1-milestone"
+            )
+            assert request.url.params["base"] == "main"
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "number": 3,
+                        "html_url": "https://github.com/DanielBallardP/project-assistant/pull/3",
+                        "draft": True,
+                        "node_id": "PR_kwDO_existing3",
+                    }
+                ],
+            )
+        if request.method == "PATCH" and request.url.path.endswith("/pulls/3"):
+            patch_body.update(json.loads(request.content))
+            return httpx.Response(
+                200,
+                json={
+                    "number": 3,
+                    "html_url": "https://github.com/DanielBallardP/project-assistant/pull/3",
+                    "draft": True,
+                    "node_id": "PR_kwDO_existing3",
+                },
+            )
+        if request.method == "POST" and request.url.path == "/graphql":
+            gql = json.loads(request.content)
+            assert "markPullRequestReadyForReview" in gql["query"]
+            assert gql["variables"] == {"pullRequestId": "PR_kwDO_existing3"}
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "markPullRequestReadyForReview": {
+                            "pullRequest": {"number": 3, "isDraft": False}
+                        }
+                    }
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    with RestGitHubClient(
+        owner="DanielBallardP",
+        repo="project-assistant",
+        token="tok",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        pr = client.create_pull_request(
+            title="[High Risk] Issue #1: Milestone 1",
+            body="Updated audit trail.",
+            head="factory/issue-1-milestone",
+            base="main",
+            draft=False,
+        )
+
+    assert calls == [
+        ("POST", "/repos/DanielBallardP/project-assistant/pulls"),
+        ("GET", "/repos/DanielBallardP/project-assistant/pulls"),
+        ("PATCH", "/repos/DanielBallardP/project-assistant/pulls/3"),
+        ("POST", "/graphql"),
+    ]
+    assert patch_body == {
+        "title": "[High Risk] Issue #1: Milestone 1",
+        "body": "Updated audit trail.",
+    }
+    assert pr == PullRequestResult(
+        number=3,
+        url="https://github.com/DanielBallardP/project-assistant/pull/3",
+        branch="factory/issue-1-milestone",
+        draft=False,
+        node_id="PR_kwDO_existing3",
+    )
+
+
+def test_create_pull_request_reraises_422_when_no_existing_open_pr_matches() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(422, json={"message": "Validation Failed"})
+        if request.method == "GET":
+            return httpx.Response(200, json=[])
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    with (
+        RestGitHubClient(
+            owner="DanielBallardP",
+            repo="project-assistant",
+            token="tok",
+            transport=httpx.MockTransport(handler),
+        ) as client,
+        pytest.raises(GitHubClientError, match="HTTP 422"),
+    ):
+        client.create_pull_request(
+            title="Broken base",
+            body="Body",
+            head="factory/issue-99",
+            base="nonexistent",
+        )
+
+
 @pytest.mark.parametrize("status_code", [401, 404, 500])
 def test_http_errors_raise_github_client_error_without_leaking_token(
     status_code: int,
