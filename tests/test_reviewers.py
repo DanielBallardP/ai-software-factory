@@ -206,6 +206,44 @@ def test_code_quality_reviewer_falls_back_when_include_raw_unsupported() -> None
     assert usage.cost_estimated is True
 
 
+def test_code_quality_reviewer_includes_diff_coverage_and_missing_spec_files() -> None:
+    expected = ReviewerOutput(
+        reviewer="code_quality",
+        summary="Incomplete implementation: missing required files.",
+        findings=[
+            _finding(
+                reviewer="code_quality",
+                severity="blocking",
+                file="pyproject.toml",
+                line=1,
+                title="Missing required implementation files",
+            )
+        ],
+    )
+    model = FakeReviewModel([expected])
+
+    output, _ = run_code_quality_reviewer(
+        spec=_ready_spec(),
+        diff="diff --git a/pyproject.toml b/pyproject.toml\n+qdrant-client = '1.0'\n",
+        gate_report=_passing_gate(),
+        model=model,
+        builder_hit_step_limit=True,
+    )
+
+    assert output == expected
+    system_prompt = str(model.calls[0][0].content)
+    user_prompt = str(model.calls[0][1].content)
+    assert "NEVER return findings=[] for a partial implementation" in system_prompt
+    assert "ignore = [...]" in system_prompt
+    assert "<diff_coverage>" in user_prompt
+    assert "Changed files in diff (1): pyproject.toml" in user_prompt
+    assert (
+        "Planned spec files NOT modified in diff (2): src/app.py, src/static/app.js"
+        in user_prompt
+    )
+    assert "Builder hit max_steps limit: YES" in user_prompt
+
+
 # --- 3. Multimodal UI/UX reviewer ---
 
 
