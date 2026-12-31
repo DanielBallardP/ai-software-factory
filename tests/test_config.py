@@ -26,6 +26,7 @@ def test_loads_project_assistant_policy():
     assert policy.sandbox.network_disabled is True
     assert policy.sandbox.allow_dependency_install is True
     assert policy.budgets.max_builder_steps == 50
+    assert "uv run ruff check --ignore EXE002 ." in policy.deterministic_gate.commands
     assert policy.ui_review is not None
     assert policy.ui_review.watch_paths == ["src/project_assistant/static/**"]
     assert policy.ui_review.urls == ["http://127.0.0.1:8000/"]
