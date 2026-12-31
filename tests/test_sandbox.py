@@ -284,12 +284,16 @@ def test_create_worktree_recovers_from_existing_stale_directory(
     manager.remove_worktree(second.path)
 
 
-def test_push_branch_redacts_token_on_git_error(
+def test_push_branch_disables_credential_helper_and_redacts_token_on_error(
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     secret_token = "ghp_super_secret_push_token"
+    captured_cmd: list[str] = []
+    captured_env: dict[str, str] = {}
 
     def fake_push(cmd, **kwargs):
+        captured_cmd.extend(cmd)
+        captured_env.update(kwargs.get("env") or {})
         # Simulate git echoing the command/auth header in stderr on failure
         return subprocess.CompletedProcess(
             cmd,
@@ -304,7 +308,12 @@ def test_push_branch_redacts_token_on_git_error(
     with pytest.raises(SandboxError) as exc_info:
         manager.push_branch(git_repo, "factory/issue-1", token=secret_token)
 
+    # Disables inherited credential helpers (e.g. Windows GCM) & terminal prompts
+    assert captured_cmd[:3] == ["git", "-c", "credential.helper="]
+    assert captured_env.get("GIT_TERMINAL_PROMPT") == "0"
+
     error_text = str(exc_info.value)
+    assert error_text.startswith("git push failed (exit code 128):")
     assert secret_token not in error_text
     assert "***" in error_text
 

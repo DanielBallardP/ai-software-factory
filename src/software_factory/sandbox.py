@@ -9,6 +9,7 @@ Security boundary:
 """
 
 import base64
+import os
 import re
 import shutil
 import subprocess
@@ -238,17 +239,31 @@ class WorktreeManager:
         self._base_repo = base_repo_path
         self._worktrees_dir = worktrees_dir
 
+    @staticmethod
+    def _git_subcommand(args: list[str]) -> str:
+        """Return the git subcommand name, skipping leading `-c key=val` pairs."""
+        idx = 0
+        while idx < len(args):
+            if args[idx] == "-c":
+                idx += 2
+                continue
+            return args[idx]
+        return args[0] if args else ""
+
     def _run_git(
         self,
         args: list[str],
         *,
         cwd: Path | None = None,
         redacted_secrets: tuple[str, ...] = (),
+        env: dict[str, str] | None = None,
     ) -> str:
+        run_env = {**os.environ, **env} if env is not None else None
         try:
             completed = subprocess.run(
                 ["git", *args],
                 cwd=cwd,
+                env=run_env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -263,8 +278,9 @@ class WorktreeManager:
             for secret in redacted_secrets:
                 if secret:
                     detail = detail.replace(secret, "***")
+            subcmd = self._git_subcommand(args)
             raise SandboxError(
-                f"git {args[0]} failed (exit code {completed.returncode}): {detail}"
+                f"git {subcmd} failed (exit code {completed.returncode}): {detail}"
             )
         return completed.stdout
 
@@ -348,6 +364,10 @@ class WorktreeManager:
             )
             args.extend(
                 [
+                    # Clear inherited system/global credential helpers (e.g. Windows
+                    # Git Credential Manager) so ASF_GITHUB_TOKEN is used exclusively.
+                    "-c",
+                    "credential.helper=",
                     "-c",
                     "http.https://github.com/.extraHeader="
                     f"AUTHORIZATION: basic {encoded}",
@@ -358,7 +378,12 @@ class WorktreeManager:
         args.extend(
             ["push", "--force-with-lease", "origin", f"HEAD:refs/heads/{branch}"]
         )
-        self._run_git(args, cwd=worktree_path, redacted_secrets=redacted)
+        self._run_git(
+            args,
+            cwd=worktree_path,
+            redacted_secrets=redacted,
+            env={"GIT_TERMINAL_PROMPT": "0"},
+        )
 
     def remove_worktree(self, worktree_path: Path) -> None:
         """Force-remove a worktree directory and prune stale Git metadata."""

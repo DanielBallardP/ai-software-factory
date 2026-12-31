@@ -6,6 +6,7 @@ import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from langgraph.types import Command
 from pydantic import ValidationError
@@ -62,7 +63,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--thread-id",
         type=str,
         default=None,
-        help="Durable LangGraph checkpoint thread ID (defaults to 'issue-<N>').",
+        help=(
+            "Durable LangGraph checkpoint thread ID "
+            "(defaults to unique 'issue-<N>-<id>')."
+        ),
     )
     run_parser.add_argument(
         "--dry-run",
@@ -352,6 +356,11 @@ def _finalize_cli_outcome(
     return 1
 
 
+def _default_thread_id(issue_number: int) -> str:
+    """Return a unique default checkpoint thread ID for a fresh `factory run`."""
+    return f"issue-{issue_number}-{uuid4().hex[:8]}"
+
+
 def _run_command(
     args: argparse.Namespace,
     *,
@@ -371,7 +380,7 @@ def _run_command(
     base_repo_path = workspace_root / "repos" / policy.owner / policy.repo_name
     worktrees_dir = workspace_root / "worktrees" / policy.owner / policy.repo_name
     checkpoints_db = workspace_root / "checkpoints.sqlite3"
-    thread_id = (args.thread_id or "").strip() or f"issue-{args.issue}"
+    thread_id = (args.thread_id or "").strip() or _default_thread_id(args.issue)
 
     worktree_manager = WorktreeManager(base_repo_path, worktrees_dir)
     command_runner = DockerCommandRunner(policy.sandbox)
