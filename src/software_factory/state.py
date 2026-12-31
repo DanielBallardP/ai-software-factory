@@ -335,6 +335,7 @@ class FactoryState(TypedDict, total=False):
     worktree_path: str
     diff: str
     builder_notes: str
+    builder_hit_step_limit: bool
     gate_report: GateReport
     visual_probe: VisualProbeReport | None
     security_review: ReviewerOutput | None

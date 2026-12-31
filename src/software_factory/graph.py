@@ -382,6 +382,13 @@ def build_factory_graph(
             gate_report = state.get("gate_report")
             if gate_report is not None and not gate_report.passed:
                 feedback = gate_report.failure_summary()
+            elif state.get("builder_hit_step_limit"):
+                feedback = (
+                    "The previous Builder run hit max_steps before completing "
+                    "cleanly. Inspect the current worktree, complete all remaining "
+                    "acceptance criteria and tests from the spec, run verification "
+                    "checks, and stop calling tools once finished."
+                )
 
         try:
             result = run_builder(
@@ -401,6 +408,7 @@ def build_factory_graph(
 
         update: dict[str, Any] = {
             "builder_notes": result.notes,
+            "builder_hit_step_limit": result.hit_step_limit,
             "diff": diff,
             "status": "building",
         }
@@ -426,6 +434,36 @@ def build_factory_graph(
                     "gate_report": report,
                     "status": "escalated",
                     "error": "Builder produced no file changes to commit.",
+                }
+            if state.get("builder_hit_step_limit"):
+                if is_cost_budget_exceeded(
+                    state.get("cost_report"),
+                    deps.policy.budgets.max_issue_cost_usd,
+                ):
+                    return {
+                        "gate_report": report,
+                        "status": "escalated",
+                        "error": (
+                            "Builder hit max_steps without completing cleanly and "
+                            "issue cost budget "
+                            f"(${deps.policy.budgets.max_issue_cost_usd:.2f}) "
+                            "was reached."
+                        ),
+                    }
+                current_rework = state.get("rework_iteration", 0)
+                if current_rework < deps.policy.budgets.max_rework_iterations:
+                    return {
+                        "gate_report": report,
+                        "rework_iteration": current_rework + 1,
+                        "status": "gate_failed",
+                    }
+                return {
+                    "gate_report": report,
+                    "status": "escalated",
+                    "error": (
+                        "Builder hit max_steps without completing cleanly after "
+                        f"{current_rework} rework iteration(s)."
+                    ),
                 }
             return {
                 "gate_report": report,
@@ -495,6 +533,7 @@ def build_factory_graph(
                 gate_report=state.get("gate_report"),
                 model=active_review_model,
                 model_name=deps.model_name,
+                builder_hit_step_limit=bool(state.get("builder_hit_step_limit", False)),
             )
         except (ReviewerError, ValueError) as exc:
             return {"review_errors": [f"code_quality_reviewer: {exc}"]}

@@ -1157,3 +1157,129 @@ def test_graph_sqlite_checkpointer_survives_process_restart_strict_msgpack(
         assert gh2.created_prs == []  # PR from first run was not re-created
         assert len(gh2.comments) == 1
         assert "Human sign-off granted" in gh2.comments[0][1]
+
+
+def test_graph_builder_hit_step_limit_reworks_and_escalates_draft_pr(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    """Builder hitting max_steps must never pass Stage 3.5 as a clean PR."""
+    policy = _make_policy(max_rework_iterations=1)
+    policy = policy.model_copy(
+        update={"budgets": policy.budgets.model_copy(update={"max_builder_steps": 1})}
+    )
+
+    # Both attempts make 1 tool call and exhaust max_builder_steps=1
+    step_limited_calls = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "write_file",
+                    "args": {"path": "src/app.py", "content": "VALUE = 2\n"},
+                    "id": "step-limit-1",
+                }
+            ],
+        ),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "write_file",
+                    "args": {"path": "src/app.py", "content": "VALUE = 3\n"},
+                    "id": "step-limit-2",
+                }
+            ],
+        ),
+    ]
+    gh = FakeGitHubClient(_make_issue())
+    wt = LocalWorktreeManager(git_repo, tmp_path / "wt")
+    builder_model = FakeBuilderModel(step_limited_calls)
+    review_model = FakeReviewModel()
+    graph = build_factory_graph(
+        FactoryDependencies(
+            policy=policy,
+            github_client=gh,
+            worktree_manager=wt,
+            command_runner=FakeCommandRunner([*_passing_gate(), *_passing_gate()]),
+            spec_model=FakeSpecModel(_ready_spec()),
+            builder_model=builder_model,
+            review_model=review_model,
+        )
+    )
+
+    res = graph.invoke(
+        {"issue_number": 42},
+        config={"configurable": {"thread_id": "step-limit-42"}},
+    )
+
+    assert res["status"] == "escalated"
+    assert res["rework_iteration"] == 1
+    assert "hit max_steps" in res["error"]
+    # Second Builder attempt received step-limit rework feedback
+    second_prompt = str(builder_model.calls[1][1].content)
+    assert "<rework_feedback>" in second_prompt
+    assert "hit max_steps" in second_prompt
+    # Escalates cleanly to Draft PR without wasting Stage 4 reviewers or auto-merge
+    assert review_model.invoked_roles == []
+    assert gh.auto_merge_calls == []
+    assert len(gh.created_prs) == 1
+    assert gh.created_prs[0]["title"].startswith("[Escalated]")
+    assert gh.created_prs[0]["draft"] is True
+
+
+def test_graph_builder_recovers_after_hitting_step_limit_on_first_attempt(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    policy = _make_policy(max_rework_iterations=1)
+    policy = policy.model_copy(
+        update={"budgets": policy.budgets.model_copy(update={"max_builder_steps": 2})}
+    )
+
+    # Attempt 1: 2 tool calls -> hits max_builder_steps=2
+    # Attempt 2 (rework): 1 clean final message -> finishes with hit_step_limit=False
+    responses = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "write_file",
+                    "args": {"path": "src/app.py", "content": "VALUE = 2\n"},
+                    "id": "call-1",
+                }
+            ],
+        ),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "read_file",
+                    "args": {"path": "src/app.py"},
+                    "id": "call-2",
+                }
+            ],
+        ),
+        AIMessage(content="Verified VALUE = 2 and all acceptance criteria."),
+    ]
+    gh = FakeGitHubClient(_make_issue())
+    wt = LocalWorktreeManager(git_repo, tmp_path / "wt")
+    graph = build_factory_graph(
+        FactoryDependencies(
+            policy=policy,
+            github_client=gh,
+            worktree_manager=wt,
+            command_runner=FakeCommandRunner([*_passing_gate(), *_passing_gate()]),
+            spec_model=FakeSpecModel(_ready_spec()),
+            builder_model=FakeBuilderModel(responses),
+            review_model=FakeReviewModel(),
+            dry_run=True,
+        )
+    )
+
+    res = graph.invoke(
+        {"issue_number": 42},
+        config={"configurable": {"thread_id": "step-recover-42"}},
+    )
+
+    assert res["status"] == "pr_opened"
+    assert res["rework_iteration"] == 1
+    assert res["builder_hit_step_limit"] is False
