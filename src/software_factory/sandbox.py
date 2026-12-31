@@ -9,12 +9,14 @@ Security boundary:
 """
 
 import base64
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import time
 import unicodedata
+from contextlib import suppress
 from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
@@ -103,12 +105,33 @@ class CommandRunner(Protocol):
     ) -> CommandResult: ...
 
 
+class DependencySyncRunner(Protocol):
+    """Optional extension for runners supporting controlled `uv sync` installs."""
+
+    def sync_dependencies(
+        self,
+        *,
+        workdir: Path,
+        timeout_s: int,
+    ) -> CommandResult: ...
+
+
+_DEPENDENCY_SYNC_CMD = "uv sync --no-install-project --inexact"
+
+
+def venv_volume_name(workdir: Path) -> str:
+    """Return a deterministic Docker named volume for one issue worktree's /opt/venv."""
+    digest = hashlib.sha256(str(workdir.resolve()).encode("utf-8")).hexdigest()[:12]
+    return f"asf-venv-{digest}"
+
+
 def build_docker_command(
     *,
     policy: SandboxPolicy,
     workdir: Path,
     command: str,
     container_name: str,
+    venv_volume: str | None = None,
 ) -> list[str]:
     """Build a hardened, secret-free `docker run` invocation for one command."""
     if not command.strip():
@@ -139,6 +162,9 @@ def build_docker_command(
     if policy.network_disabled:
         args.extend(["--network", "none"])
 
+    if venv_volume:
+        args.extend(["-v", f"{venv_volume}:/opt/venv:rw"])
+
     args.extend(
         [
             "-v",
@@ -152,6 +178,61 @@ def build_docker_command(
         ]
     )
     return args
+
+
+def build_dependency_sync_command(
+    *,
+    policy: SandboxPolicy,
+    workdir: Path,
+    container_name: str,
+    venv_volume: str,
+) -> list[str]:
+    """Build a locked-down `docker run` command solely for `uv sync` into /opt/venv.
+
+    Unlike normal Builder commands, this enables network access ONLY for the fixed
+    `uv sync --no-install-project --inexact` command (no arbitrary LLM shell input,
+    zero host secrets, non-root UID 1000, dropped capabilities). `--inexact` preserves
+    pre-baked scanner tools like `bandit` inside `/opt/venv`.
+    """
+    if not container_name.strip():
+        raise ValueError("container_name must not be empty")
+    if not venv_volume.strip():
+        raise ValueError("venv_volume must not be empty")
+
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "--init",
+        "--name",
+        container_name,
+        "--user",
+        "1000:1000",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "--pids-limit",
+        "256",
+        "--memory",
+        policy.memory_limit,
+        "--cpus",
+        str(policy.cpu_limit),
+        "-e",
+        "UV_OFFLINE=0",
+        "-e",
+        "UV_NO_SYNC=0",
+        "-v",
+        f"{venv_volume}:/opt/venv:rw",
+        "-v",
+        f"{workdir.resolve()}:/workspace:rw",
+        "-w",
+        "/workspace",
+        policy.image,
+        "sh",
+        "-c",
+        _DEPENDENCY_SYNC_CMD,
+    ]
 
 
 def _decode_stream(stream: str | bytes | None) -> str:
@@ -168,24 +249,14 @@ class DockerCommandRunner:
     def __init__(self, policy: SandboxPolicy) -> None:
         self._policy = policy
 
-    def run(
+    def _execute_docker(
         self,
-        command: str,
         *,
-        workdir: Path,
+        docker_cmd: list[str],
+        display_command: str,
+        container_name: str,
         timeout_s: int,
     ) -> CommandResult:
-        if timeout_s < 1:
-            raise ValueError("timeout_s must be at least 1")
-
-        container_name = f"asf-{uuid4().hex[:12]}"
-        docker_cmd = build_docker_command(
-            policy=self._policy,
-            workdir=workdir,
-            command=command,
-            container_name=container_name,
-        )
-
         started = time.monotonic()
         try:
             completed = subprocess.run(
@@ -208,7 +279,7 @@ class DockerCommandRunner:
                 check=False,
             )
             return CommandResult(
-                command=command,
+                command=display_command,
                 exit_code=None,
                 stdout=_decode_stream(exc.stdout),
                 stderr=_decode_stream(exc.stderr),
@@ -217,13 +288,81 @@ class DockerCommandRunner:
             )
 
         return CommandResult(
-            command=command,
+            command=display_command,
             exit_code=completed.returncode,
             stdout=completed.stdout or "",
             stderr=completed.stderr or "",
             timed_out=False,
             duration_s=round(time.monotonic() - started, 3),
         )
+
+    def run(
+        self,
+        command: str,
+        *,
+        workdir: Path,
+        timeout_s: int,
+    ) -> CommandResult:
+        if timeout_s < 1:
+            raise ValueError("timeout_s must be at least 1")
+
+        container_name = f"asf-{uuid4().hex[:12]}"
+        venv_vol = (
+            venv_volume_name(workdir) if self._policy.allow_dependency_install else None
+        )
+        docker_cmd = build_docker_command(
+            policy=self._policy,
+            workdir=workdir,
+            command=command,
+            container_name=container_name,
+            venv_volume=venv_vol,
+        )
+        return self._execute_docker(
+            docker_cmd=docker_cmd,
+            display_command=command,
+            container_name=container_name,
+            timeout_s=timeout_s,
+        )
+
+    def sync_dependencies(
+        self,
+        *,
+        workdir: Path,
+        timeout_s: int,
+    ) -> CommandResult:
+        """Install/update pyproject.toml dependencies into this worktree's venv."""
+        if timeout_s < 1:
+            raise ValueError("timeout_s must be at least 1")
+        if not self._policy.allow_dependency_install:
+            raise SandboxError(
+                "Dependency installation is disabled by sandbox policy "
+                "(set sandbox.allow_dependency_install: true to enable)."
+            )
+
+        container_name = f"asf-deps-{uuid4().hex[:10]}"
+        docker_cmd = build_dependency_sync_command(
+            policy=self._policy,
+            workdir=workdir,
+            container_name=container_name,
+            venv_volume=venv_volume_name(workdir),
+        )
+        return self._execute_docker(
+            docker_cmd=docker_cmd,
+            display_command=_DEPENDENCY_SYNC_CMD,
+            container_name=container_name,
+            timeout_s=timeout_s,
+        )
+
+    def cleanup_worktree_volume(self, workdir: Path) -> None:
+        """Best-effort removal of the per-worktree Docker virtualenv volume."""
+        if not self._policy.allow_dependency_install:
+            return
+        with suppress(OSError):
+            subprocess.run(
+                ["docker", "volume", "rm", "-f", venv_volume_name(workdir)],
+                capture_output=True,
+                check=False,
+            )
 
 
 class WorktreeInfo(BaseModel):
@@ -358,14 +497,14 @@ class WorktreeManager:
         if not branch.strip():
             raise ValueError("branch must not be empty")
 
-        args: list[str] = []
+        auth_args: list[str] = []
         redacted: tuple[str, ...] = ()
         if token and token.strip():
             raw_token = token.strip()
             encoded = base64.b64encode(f"x-access-token:{raw_token}".encode()).decode(
                 "ascii"
             )
-            args.extend(
+            auth_args.extend(
                 [
                     # Clear inherited system/global credential helpers (e.g. Windows
                     # Git Credential Manager) so ASF_GITHUB_TOKEN is used exclusively.
@@ -378,11 +517,32 @@ class WorktreeManager:
             )
             redacted = (raw_token, encoded)
 
-        args.extend(
-            ["push", "--force-with-lease", "origin", f"HEAD:refs/heads/{branch}"]
-        )
+        # Best-effort fetch of any pre-existing remote issue branch so
+        # `--force-with-lease` has an up-to-date tracking ref instead of `(stale info)`.
+        fetch_args = [
+            *auth_args,
+            "fetch",
+            "--no-tags",
+            "origin",
+            f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+        ]
+        with suppress(SandboxError):
+            self._run_git(
+                fetch_args,
+                cwd=worktree_path,
+                redacted_secrets=redacted,
+                env={"GIT_TERMINAL_PROMPT": "0"},
+            )
+
+        push_args = [
+            *auth_args,
+            "push",
+            "--force-with-lease",
+            "origin",
+            f"HEAD:refs/heads/{branch}",
+        ]
         self._run_git(
-            args,
+            push_args,
             cwd=worktree_path,
             redacted_secrets=redacted,
             env={"GIT_TERMINAL_PROMPT": "0"},

@@ -466,3 +466,43 @@ def test_build_builder_tools_exposes_all_tools_and_executes_against_worktree(
         by_name["delete_file"].invoke({"path": "tmp_file.py"}) == "Deleted tmp_file.py."
     )
     assert not (sample_repo / "tmp_file.py").exists()
+
+
+def test_build_builder_tools_exposes_sync_dependencies_only_when_enabled(
+    sample_repo: Path,
+) -> None:
+    class _SyncRunner(_FakeRunner):
+        def __init__(self) -> None:
+            super().__init__(CommandResult(command="pytest", exit_code=0))
+            self.sync_calls: list[tuple[Path, int]] = []
+
+        def sync_dependencies(self, *, workdir: Path, timeout_s: int) -> CommandResult:
+            self.sync_calls.append((workdir, timeout_s))
+            return CommandResult(
+                command="uv sync --no-install-project --inexact",
+                exit_code=0,
+                stdout="Installed 2 packages",
+                duration_s=2.4,
+            )
+
+    runner = _SyncRunner()
+    disabled_tools = build_builder_tools(
+        sample_repo,
+        runner=runner,
+        command_timeout_s=45,
+        allow_dependency_install=False,
+    )
+    assert "sync_dependencies" not in [t.name for t in disabled_tools]
+
+    enabled_tools = build_builder_tools(
+        sample_repo,
+        runner=runner,
+        command_timeout_s=45,
+        allow_dependency_install=True,
+    )
+    by_name = {t.name: t for t in enabled_tools}
+    assert "sync_dependencies" in by_name
+    out = by_name["sync_dependencies"].invoke({})
+    assert "PASS (exit 0)" in out
+    assert "Installed 2 packages" in out
+    assert runner.sync_calls == [(sample_repo.resolve(), 300)]

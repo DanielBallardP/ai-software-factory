@@ -17,6 +17,7 @@ from software_factory.sandbox import (
     SandboxSecurityError,
     resolve_safe_path,
 )
+from software_factory.state import CommandResult
 
 _IGNORED_DIRS = frozenset(
     {
@@ -428,6 +429,30 @@ def delete_repo_file(repo_root: Path, path: str) -> str:
     return f"Deleted {rel_path}."
 
 
+def _format_command_result(
+    result: CommandResult,
+    *,
+    timeout_s: int,
+    max_output_chars: int,
+) -> str:
+    if result.passed:
+        status = "PASS (exit 0)"
+    elif result.timed_out:
+        status = f"TIMED OUT after {timeout_s}s"
+    else:
+        status = f"FAIL (exit {result.exit_code})"
+
+    sections = [f"Status: {status} ({result.duration_s:.1f}s)"]
+    if result.stdout:
+        sections.append(f"stdout:\n{_truncate_tail(result.stdout, max_output_chars)}")
+    if result.stderr:
+        sections.append(f"stderr:\n{_truncate_tail(result.stderr, max_output_chars)}")
+    if not result.stdout and not result.stderr:
+        sections.append("(no output)")
+
+    return "\n\n".join(sections)
+
+
 def run_sandbox_command(
     runner: CommandRunner,
     worktree_root: Path,
@@ -450,22 +475,42 @@ def run_sandbox_command(
     except SandboxError as exc:
         return f"Error: Sandbox execution failed: {exc}"
 
-    if result.passed:
-        status = "PASS (exit 0)"
-    elif result.timed_out:
-        status = f"TIMED OUT after {timeout_s}s"
-    else:
-        status = f"FAIL (exit {result.exit_code})"
+    return _format_command_result(
+        result,
+        timeout_s=timeout_s,
+        max_output_chars=max_output_chars,
+    )
 
-    sections = [f"Status: {status} ({result.duration_s:.1f}s)"]
-    if result.stdout:
-        sections.append(f"stdout:\n{_truncate_tail(result.stdout, max_output_chars)}")
-    if result.stderr:
-        sections.append(f"stderr:\n{_truncate_tail(result.stderr, max_output_chars)}")
-    if not result.stdout and not result.stderr:
-        sections.append("(no output)")
 
-    return "\n\n".join(sections)
+def sync_sandbox_dependencies(
+    runner: CommandRunner,
+    worktree_root: Path,
+    *,
+    timeout_s: int,
+    max_output_chars: int = _MAX_CMD_OUTPUT_CHARS,
+) -> str:
+    """Install pyproject.toml dependencies into the worktree sandbox virtualenv."""
+    if timeout_s < 1:
+        raise ValueError("timeout_s must be at least 1")
+    if max_output_chars < 1:
+        raise ValueError("max_output_chars must be at least 1")
+
+    sync_fn = getattr(runner, "sync_dependencies", None)
+    if not callable(sync_fn):
+        return (
+            "Error: Sandbox runner does not support controlled dependency installation."
+        )
+
+    try:
+        result = sync_fn(workdir=worktree_root, timeout_s=timeout_s)
+    except SandboxError as exc:
+        return f"Error: Dependency sync failed: {exc}"
+
+    return _format_command_result(
+        result,
+        timeout_s=timeout_s,
+        max_output_chars=max_output_chars,
+    )
 
 
 def build_builder_tools(
@@ -473,6 +518,7 @@ def build_builder_tools(
     *,
     runner: CommandRunner,
     command_timeout_s: int,
+    allow_dependency_install: bool = False,
 ) -> list[BaseTool]:
     """Bind read, write, edit, delete, and sandboxed command tools to a worktree."""
     if command_timeout_s < 1:
@@ -506,4 +552,32 @@ def build_builder_tools(
             timeout_s=command_timeout_s,
         )
 
-    return [*readonly_tools, write_file, edit_file, delete_file, run_command]
+    tools: list[BaseTool] = [
+        *readonly_tools,
+        write_file,
+        edit_file,
+        delete_file,
+        run_command,
+    ]
+
+    if allow_dependency_install and callable(
+        getattr(runner, "sync_dependencies", None)
+    ):
+        dep_timeout = max(command_timeout_s, 300)
+
+        @tool
+        def sync_dependencies() -> str:
+            """Sync dependencies from pyproject.toml into the sandbox virtualenv.
+
+            Call this ONCE after editing pyproject.toml so newly added Python packages
+            are available to offline `run_command` (pytest/ruff) calls.
+            """
+            return sync_sandbox_dependencies(
+                runner,
+                root,
+                timeout_s=dep_timeout,
+            )
+
+        tools.append(sync_dependencies)
+
+    return tools

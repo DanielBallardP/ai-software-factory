@@ -4,8 +4,11 @@ Implements an approved SpecDocument inside an isolated Git worktree, executing
 all shell/test/lint commands through the ephemeral Docker CommandRunner sandbox.
 """
 
+import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -52,13 +55,17 @@ Security & engineering rules:
    rewriting whole files; use `write_file` for new files.
 3. Always add or update tests matching the Test Plan and run linters/tests via
    `run_command` before finishing.
-4. Keep changes tightly scoped to the specification — no unrelated refactoring or
+4. `run_command` executes offline (`--network=none`). If you add or update packages in
+   `pyproject.toml` and the `sync_dependencies` tool is available, call
+   `sync_dependencies` ONCE after editing `pyproject.toml` to install them into the
+   sandbox virtualenv — never try to download packages via `run_command`.
+5. Keep changes tightly scoped to the specification — no unrelated refactoring or
    leftover debug files.
-5. Never touch `.git` metadata or run `git commit` / `git push`; the trusted host
+6. Never touch `.git` metadata or run `git commit` / `git push`; the trusted host
    orchestrator handles all Git commits, pushes, and PR creation after verification.
-6. When {_FEEDBACK_OPEN_TAG} ... {_FEEDBACK_CLOSE_TAG} is provided, inspect the current
+7. When {_FEEDBACK_OPEN_TAG} ... {_FEEDBACK_CLOSE_TAG} is provided, inspect the current
    worktree state and fix every reported failure rather than starting over.
-7. When implementation and local checks are complete, stop calling tools and respond
+8. When implementation and local checks are complete, stop calling tools and respond
    with a concise summary of what you changed and which checks you ran.
 """
 
@@ -206,6 +213,40 @@ def _execute_tool_call(
     )
 
 
+def _summarize_tool_call(name: str, args: Any) -> str:
+    """Return a concise single-line preview of a Builder tool invocation."""
+    if not isinstance(args, dict) or not args:
+        return f"{name}()"
+    if "path" in args:
+        return f"{name}({args['path']!r})"
+    if "command" in args:
+        cmd = str(args["command"]).strip()
+        if len(cmd) > 64:
+            cmd = cmd[:61] + "..."
+        return f"{name}({cmd!r})"
+    if "query" in args:
+        return f"{name}({args['query']!r})"
+    keys = ", ".join(sorted(str(k) for k in args))
+    return f"{name}({keys})"
+
+
+def _first_line_preview(text: str, max_chars: int = 120) -> str:
+    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    if len(first) <= max_chars:
+        return first
+    return first[: max_chars - 3] + "..."
+
+
+def _append_trace_event(trace_path: Path | None, record: dict[str, Any]) -> None:
+    if trace_path is None:
+        return
+    payload = {"timestamp_utc": datetime.now(UTC).isoformat(), **record}
+    with suppress(OSError):
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+        with trace_path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
 def run_builder(
     *,
     issue: IssueInput,
@@ -216,7 +257,10 @@ def run_builder(
     model_name: str = "unknown",
     max_steps: int = _DEFAULT_MAX_STEPS,
     command_timeout_s: int = _DEFAULT_COMMAND_TIMEOUT_S,
+    allow_dependency_install: bool = False,
     feedback: str | None = None,
+    progress_fn: Callable[[str], None] | None = None,
+    trace_path: Path | None = None,
 ) -> BuilderResult:
     """Run Stage 3 Builder inside worktree_root using sandboxed CommandRunner."""
     if spec.status != "ready":
@@ -231,6 +275,7 @@ def run_builder(
         worktree_root,
         runner=runner,
         command_timeout_s=command_timeout_s,
+        allow_dependency_install=allow_dependency_install,
     )
     tools_by_name = {tool_obj.name: tool_obj for tool_obj in tools}
     tool_model = model.bind_tools(tools)
@@ -260,6 +305,18 @@ def run_builder(
                 _extract_text_content(response.content)
                 or "Builder completed without additional notes."
             )
+            if progress_fn is not None:
+                progress_fn(f"[Builder {step}/{max_steps}] Finished cleanly.")
+            _append_trace_event(
+                trace_path,
+                {
+                    "event": "builder_finished",
+                    "step": step,
+                    "max_steps": max_steps,
+                    "hit_step_limit": False,
+                    "notes_preview": _first_line_preview(notes, 300),
+                },
+            )
             return BuilderResult(
                 notes=notes,
                 steps_used=step,
@@ -267,15 +324,49 @@ def run_builder(
                 usage=meter.finish(),
             )
 
+        step_events: list[dict[str, Any]] = []
         for idx, tool_call in enumerate(response.tool_calls, start=1):
-            messages.append(
-                _execute_tool_call(
-                    tool_call,
-                    tools_by_name,
-                    fallback_id=f"call-{step}-{idx}",
-                )
+            tool_msg = _execute_tool_call(
+                tool_call,
+                tools_by_name,
+                fallback_id=f"call-{step}-{idx}",
             )
+            messages.append(tool_msg)
+            name = str(tool_call.get("name") or "unknown")
+            summary = _summarize_tool_call(name, tool_call.get("args"))
+            result_preview = _first_line_preview(str(tool_msg.content))
+            if progress_fn is not None:
+                progress_fn(
+                    f"[Builder {step}/{max_steps}] {summary} -> {result_preview}"
+                )
+            step_events.append(
+                {
+                    "tool": name,
+                    "summary": summary,
+                    "result_preview": _first_line_preview(str(tool_msg.content), 300),
+                }
+            )
+        _append_trace_event(
+            trace_path,
+            {
+                "event": "builder_step",
+                "step": step,
+                "max_steps": max_steps,
+                "tool_calls": step_events,
+            },
+        )
 
+    if progress_fn is not None:
+        progress_fn(f"[Builder {max_steps}/{max_steps}] Reached max_steps limit.")
+    _append_trace_event(
+        trace_path,
+        {
+            "event": "builder_step_limit",
+            "step": max_steps,
+            "max_steps": max_steps,
+            "hit_step_limit": True,
+        },
+    )
     return BuilderResult(
         notes=(
             f"Builder reached max_steps ({max_steps}). Handing off current "

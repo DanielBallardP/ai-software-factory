@@ -24,6 +24,8 @@ def test_loads_project_assistant_policy():
     assert policy.intake.trigger_label == "ai-factory"
     assert policy.intake.allowed_actors == ["DanielBallardP"]
     assert policy.sandbox.network_disabled is True
+    assert policy.sandbox.allow_dependency_install is True
+    assert policy.budgets.max_builder_steps == 50
     assert policy.ui_review is not None
     assert policy.ui_review.watch_paths == ["src/project_assistant/static/**"]
     assert policy.ui_review.urls == ["http://127.0.0.1:8000/"]
@@ -129,6 +131,23 @@ def test_runtime_settings_gemini_requires_real_api_key():
     )
     assert settings.llm_provider == "gemini"
     assert settings.llm_api_key == "AIza-test-key"
+
+
+def test_runtime_settings_per_stage_model_routing_and_normalization():
+    settings = RuntimeSettings(
+        llm_model="gemini-3.5-flash",
+        spec_model="   ",
+        builder_model="  gemini-3.5-pro  ",
+        review_model=None,
+        approver_model="gemini-2.5-flash-lite",
+        _env_file=None,
+    )
+    assert settings.spec_model is None
+    assert settings.builder_model == "gemini-3.5-pro"
+    assert settings.model_for_stage("spec") == "gemini-3.5-flash"
+    assert settings.model_for_stage("builder") == "gemini-3.5-pro"
+    assert settings.model_for_stage("review") == "gemini-3.5-flash"
+    assert settings.model_for_stage("approver") == "gemini-2.5-flash-lite"
 
 
 def test_ui_review_policy_allows_loopback_and_omission_on_repo_policy():
