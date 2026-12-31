@@ -517,27 +517,34 @@ class WorktreeManager:
             )
             redacted = (raw_token, encoded)
 
-        # Best-effort fetch of any pre-existing remote issue branch so
-        # `--force-with-lease` has an up-to-date tracking ref instead of `(stale info)`.
-        fetch_args = [
+        # Query the live remote tip (if any) so `--force-with-lease` uses an
+        # explicit expected OID and is immune to both unfetched remote branches and
+        # stale local tracking refs left behind after deleting a branch on GitHub.
+        expected_oid = ""
+        ls_args = [
             *auth_args,
-            "fetch",
-            "--no-tags",
+            "ls-remote",
+            "--heads",
             "origin",
-            f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+            f"refs/heads/{branch}",
         ]
         with suppress(SandboxError):
-            self._run_git(
-                fetch_args,
+            ls_output = self._run_git(
+                ls_args,
                 cwd=worktree_path,
                 redacted_secrets=redacted,
                 env={"GIT_TERMINAL_PROMPT": "0"},
             )
+            for line in ls_output.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == f"refs/heads/{branch}":
+                    expected_oid = parts[0]
+                    break
 
         push_args = [
             *auth_args,
             "push",
-            "--force-with-lease",
+            f"--force-with-lease=refs/heads/{branch}:{expected_oid}",
             "origin",
             f"HEAD:refs/heads/{branch}",
         ]
