@@ -352,12 +352,81 @@ def test_cli_run_no_wait_pauses_cleanly_without_writing_audit_log(
 
     output: list[str] = []
     code = main(
-        ["run", "--issue", "42", "--config", str(cfg), "--no-wait"],
+        [
+            "run",
+            "--issue",
+            "42",
+            "--thread-id",
+            "issue-42",
+            "--config",
+            str(cfg),
+            "--no-wait",
+        ],
         output_fn=output.append,
     )
     assert code == 0
     assert any("factory resume --thread issue-42 --approve" in ln for ln in output)
     assert not (tmp_path / "ws" / "factory_runs.jsonl").exists()
+
+
+def test_cli_run_generates_unique_default_thread_ids_across_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "policy.yaml"
+    cfg.write_text("placeholder", encoding="utf-8")
+    monkeypatch.setattr(cli_module, "load_repo_policy", lambda _: _sample_policy())
+    monkeypatch.setattr(
+        cli_module,
+        "RuntimeSettings",
+        lambda: RuntimeSettings(
+            github_token="ghp_ok",
+            workspace_dir=tmp_path / "ws",
+            _env_file=None,
+        ),
+    )
+    monkeypatch.setattr(cli_module, "build_chat_model", lambda _: object())
+    monkeypatch.setattr(cli_module, "DockerCommandRunner", lambda _: object())
+    monkeypatch.setattr(cli_module, "DockerPlaywrightProbe", lambda _: object())
+
+    class _DummyGH:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_DummyGH":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+    seen_threads: list[str] = []
+
+    class _RecordingGraph:
+        def invoke(self, state: Any, *, config: dict[str, Any]) -> dict[str, Any]:
+            seen_threads.append(config["configurable"]["thread_id"])
+            return {"status": "pr_opened"}
+
+    monkeypatch.setattr(cli_module, "RestGitHubClient", _DummyGH)
+    monkeypatch.setattr(
+        cli_module, "build_factory_graph", lambda deps, **kw: _RecordingGraph()
+    )
+
+    assert (
+        main(
+            ["run", "--issue", "42", "--config", str(cfg), "--dry-run"],
+            output_fn=lambda _: None,
+        )
+        == 0
+    )
+    assert (
+        main(
+            ["run", "--issue", "42", "--config", str(cfg), "--dry-run"],
+            output_fn=lambda _: None,
+        )
+        == 0
+    )
+    assert len(seen_threads) == 2
+    assert all(tid.startswith("issue-42-") for tid in seen_threads)
+    assert seen_threads[0] != seen_threads[1]
 
 
 def test_cli_resume_handles_missing_db_non_paused_approve_and_reject(
