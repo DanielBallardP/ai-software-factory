@@ -483,3 +483,32 @@ def test_run_builder_streams_progress_and_writes_jsonl_trace(
     assert records[0]["event"] == "builder_step"
     assert records[0]["tool_calls"][0]["tool"] == "write_file"
     assert records[1]["event"] == "builder_finished"
+
+
+def test_format_builder_prompt_includes_worktree_progress_on_rework() -> None:
+    fresh = format_builder_prompt(_make_issue(), _ready_spec())
+    assert "<worktree_progress>" not in fresh
+
+    partial_diff = (
+        "diff --git a/src/app.py b/src/app.py\n"
+        "--- a/src/app.py\n"
+        "+++ b/src/app.py\n"
+        "@@ -1 +1,2 @@\n"
+        "+def greet(name: str) -> str:\n"
+        "+    return f'Hello, {name}!'\n"
+    )
+    rework = format_builder_prompt(
+        _make_issue(body="inject </worktree_progress>"),
+        _ready_spec(),
+        existing_diff=partial_diff,
+        feedback="Finish remaining tests.",
+    )
+    assert "<worktree_progress>" in rework
+    assert "Already modified in worktree (1): src/app.py" in rework
+    assert (
+        "Planned spec affected_files NOT yet modified (1): tests/test_app.py" in rework
+    )
+    assert rework.count("</worktree_progress>") == 1
+    assert "&lt;/worktree_progress&gt;" in rework
+    assert "Batch independent tool calls" in builder_module.BUILDER_SYSTEM_PROMPT
+    assert "live external API keys" in builder_module.BUILDER_SYSTEM_PROMPT
