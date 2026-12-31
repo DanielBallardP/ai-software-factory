@@ -429,6 +429,76 @@ def test_cli_run_generates_unique_default_thread_ids_across_runs(
     assert seen_threads[0] != seen_threads[1]
 
 
+def test_cli_run_routes_per_stage_models_and_reuses_identical_instances(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "policy.yaml"
+    cfg.write_text("placeholder", encoding="utf-8")
+    monkeypatch.setattr(cli_module, "load_repo_policy", lambda _: _sample_policy())
+    monkeypatch.setattr(
+        cli_module,
+        "RuntimeSettings",
+        lambda: RuntimeSettings(
+            github_token="ghp_ok",
+            llm_model="gemini-3.5-flash",
+            builder_model="gemini-3.5-pro",
+            workspace_dir=tmp_path / "ws",
+            _env_file=None,
+        ),
+    )
+    built_calls: list[str | None] = []
+
+    def _fake_build_model(
+        settings: RuntimeSettings, *, model_override: str | None = None
+    ) -> object:
+        built_calls.append(model_override)
+        return {"model": model_override or settings.llm_model}
+
+    monkeypatch.setattr(cli_module, "build_chat_model", _fake_build_model)
+    monkeypatch.setattr(cli_module, "DockerCommandRunner", lambda _: object())
+    monkeypatch.setattr(cli_module, "DockerPlaywrightProbe", lambda _: object())
+
+    class _DummyGH:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_DummyGH":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+    captured_deps: list[Any] = []
+
+    class _DummyGraph:
+        def invoke(self, state: Any, *, config: dict[str, Any]) -> dict[str, Any]:
+            return {"status": "pr_opened"}
+
+    def _capture_graph(deps: Any, **kw: Any) -> _DummyGraph:
+        captured_deps.append(deps)
+        return _DummyGraph()
+
+    monkeypatch.setattr(cli_module, "RestGitHubClient", _DummyGH)
+    monkeypatch.setattr(cli_module, "build_factory_graph", _capture_graph)
+
+    output: list[str] = []
+    code = main(
+        ["run", "--issue", "42", "--config", str(cfg), "--dry-run"],
+        output_fn=output.append,
+    )
+    assert code == 0
+    # Flash built once (reused for spec, review, approver) + Pro built once for builder
+    assert built_calls == [None, "gemini-3.5-pro"]
+    deps = captured_deps[0]
+    assert deps.spec_model is deps.review_model
+    assert deps.spec_model is deps.approver_model
+    assert deps.builder_model is not deps.spec_model
+    assert deps.builder_model_name == "gemini-3.5-pro"
+    assert deps.review_model_name == "gemini-3.5-flash"
+    assert deps.trace_path is not None
+    assert any("builder=gemini-3.5-pro" in line for line in output)
+
+
 def test_cli_resume_handles_missing_db_non_paused_approve_and_reject(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

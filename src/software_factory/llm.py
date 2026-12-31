@@ -15,6 +15,7 @@ from software_factory.config import RuntimeSettings
 def build_chat_model(
     settings: RuntimeSettings,
     *,
+    model_override: str | None = None,
     temperature: float = 0.0,
     timeout_s: float | None = None,
     max_retries: int | None = None,
@@ -30,7 +31,8 @@ def build_chat_model(
     if effective_retries < 0:
         raise ValueError("max_retries must be non-negative")
 
-    model_name = settings.llm_model.strip()
+    raw_model = settings.llm_model if model_override is None else model_override
+    model_name = raw_model.strip()
     if not model_name:
         raise ValueError("ASF_LLM_MODEL must be non-empty")
 

@@ -130,3 +130,18 @@ def test_build_chat_model_inherits_runtime_settings_tuning_and_thinking_level() 
     assert gemini_model.timeout == 150.0
     assert gemini_model.max_retries == 3
     assert gemini_model.reasoning_effort == "low"
+
+
+def test_build_chat_model_supports_stage_model_override() -> None:
+    settings = RuntimeSettings(
+        llm_provider="gemini",
+        llm_api_key="AIza-test-secret-key",
+        llm_model="gemini-3.5-flash",
+        _env_file=None,
+    )
+    pro_model = build_chat_model(settings, model_override="  gemini-3.5-pro  ")
+    assert isinstance(pro_model, ChatGoogleGenerativeAI)
+    assert pro_model.model == "gemini-3.5-pro"
+
+    with pytest.raises(ValueError, match="ASF_LLM_MODEL"):
+        build_chat_model(settings, model_override="   ")

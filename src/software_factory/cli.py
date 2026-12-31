@@ -243,11 +243,34 @@ def _handle_interrupts(
     return result, False
 
 
+def _build_stage_models(
+    settings: RuntimeSettings,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Build per-stage chat models, reusing instances for identical model names."""
+    default_model_name = settings.llm_model.strip()
+    names = {
+        "spec": settings.model_for_stage("spec"),
+        "builder": settings.model_for_stage("builder"),
+        "review": settings.model_for_stage("review"),
+        "approver": settings.model_for_stage("approver"),
+    }
+    cache: dict[str, Any] = {}
+    models: dict[str, Any] = {}
+    for stage, name in names.items():
+        if name not in cache:
+            if name == default_model_name:
+                cache[name] = build_chat_model(settings)
+            else:
+                cache[name] = build_chat_model(settings, model_override=name)
+        models[stage] = cache[name]
+    return models, names
+
+
 def _load_runtime_and_policy(
     config_override: Path | None,
     *,
     output_fn: OutputFn,
-) -> tuple[RuntimeSettings, RepoPolicyConfig, Any] | None:
+) -> tuple[RuntimeSettings, RepoPolicyConfig, dict[str, Any], dict[str, str]] | None:
     try:
         settings = RuntimeSettings()
         config_path = config_override or settings.config_path
@@ -261,12 +284,12 @@ def _load_runtime_and_policy(
         return None
 
     try:
-        model = build_chat_model(settings)
+        stage_models, stage_model_names = _build_stage_models(settings)
     except ValueError as exc:
         output_fn(f"Configuration error: {exc}")
         return None
 
-    return settings, policy, model
+    return settings, policy, stage_models, stage_model_names
 
 
 def _finalize_cli_outcome(
@@ -277,6 +300,7 @@ def _finalize_cli_outcome(
     policy: RepoPolicyConfig,
     workspace_root: Path,
     worktree_manager: WorktreeManager,
+    command_runner: Any = None,
     dry_run: bool,
     keep_worktree: bool,
     output_fn: OutputFn,
@@ -332,7 +356,11 @@ def _finalize_cli_outcome(
             output_fn(f"Warning: {error}")
         if worktree_str and not keep_worktree and not dry_run:
             try:
-                worktree_manager.remove_worktree(Path(worktree_str))
+                worktree_path = Path(worktree_str)
+                worktree_manager.remove_worktree(worktree_path)
+                cleanup_vol = getattr(command_runner, "cleanup_worktree_volume", None)
+                if callable(cleanup_vol):
+                    cleanup_vol(worktree_path)
             except SandboxError as exc:
                 output_fn(f"Warning: Failed to clean up worktree: {exc}")
         elif worktree_str:
@@ -374,21 +402,33 @@ def _run_command(
     loaded = _load_runtime_and_policy(args.config, output_fn=output_fn)
     if loaded is None:
         return 1
-    settings, policy, model = loaded
+    settings, policy, stage_models, stage_model_names = loaded
 
     workspace_root = settings.workspace_dir.resolve()
     base_repo_path = workspace_root / "repos" / policy.owner / policy.repo_name
     worktrees_dir = workspace_root / "worktrees" / policy.owner / policy.repo_name
     checkpoints_db = workspace_root / "checkpoints.sqlite3"
     thread_id = (args.thread_id or "").strip() or _default_thread_id(args.issue)
+    trace_path = workspace_root / "traces" / f"{thread_id}.jsonl"
 
     worktree_manager = WorktreeManager(base_repo_path, worktrees_dir)
     command_runner = DockerCommandRunner(policy.sandbox)
     visual_probe = DockerPlaywrightProbe(policy.sandbox)
 
+    unique_models = set(stage_model_names.values())
+    if len(unique_models) == 1:
+        model_summary = f"model={settings.llm_model}"
+    else:
+        model_summary = (
+            f"models(spec={stage_model_names['spec']}, "
+            f"builder={stage_model_names['builder']}, "
+            f"review={stage_model_names['review']}, "
+            f"approver={stage_model_names['approver']})"
+        )
+
     output_fn(
         f"Starting AI Software Factory for {policy.repo}#{args.issue} "
-        f"(provider={settings.llm_provider}, model={settings.llm_model}, "
+        f"(provider={settings.llm_provider}, {model_summary}, "
         f"thread={thread_id}, dry_run={args.dry_run})"
     )
 
@@ -405,12 +445,18 @@ def _run_command(
             github_client=github_client,
             worktree_manager=worktree_manager,
             command_runner=command_runner,
-            spec_model=model,
-            builder_model=model,
-            review_model=model,
-            approver_model=model,
+            spec_model=stage_models["spec"],
+            builder_model=stage_models["builder"],
+            review_model=stage_models["review"],
+            approver_model=stage_models["approver"],
             visual_probe=visual_probe,
             model_name=settings.llm_model,
+            spec_model_name=stage_model_names["spec"],
+            builder_model_name=stage_model_names["builder"],
+            review_model_name=stage_model_names["review"],
+            approver_model_name=stage_model_names["approver"],
+            progress_fn=output_fn,
+            trace_path=trace_path,
             github_token=settings.github_token,
             base_ref=f"origin/{policy.default_branch}",
             dry_run=args.dry_run,
@@ -437,6 +483,7 @@ def _run_command(
         policy=policy,
         workspace_root=workspace_root,
         worktree_manager=worktree_manager,
+        command_runner=command_runner,
         dry_run=args.dry_run,
         keep_worktree=args.keep_worktree,
         output_fn=output_fn,
@@ -457,12 +504,13 @@ def _resume_command(
     loaded = _load_runtime_and_policy(args.config, output_fn=output_fn)
     if loaded is None:
         return 1
-    settings, policy, model = loaded
+    settings, policy, stage_models, stage_model_names = loaded
 
     workspace_root = settings.workspace_dir.resolve()
     base_repo_path = workspace_root / "repos" / policy.owner / policy.repo_name
     worktrees_dir = workspace_root / "worktrees" / policy.owner / policy.repo_name
     checkpoints_db = workspace_root / "checkpoints.sqlite3"
+    trace_path = workspace_root / "traces" / f"{thread_id}.jsonl"
 
     if not checkpoints_db.exists():
         output_fn(f"Error: No checkpoint database found at {checkpoints_db}.")
@@ -486,12 +534,18 @@ def _resume_command(
             github_client=github_client,
             worktree_manager=worktree_manager,
             command_runner=command_runner,
-            spec_model=model,
-            builder_model=model,
-            review_model=model,
-            approver_model=model,
+            spec_model=stage_models["spec"],
+            builder_model=stage_models["builder"],
+            review_model=stage_models["review"],
+            approver_model=stage_models["approver"],
             visual_probe=visual_probe,
             model_name=settings.llm_model,
+            spec_model_name=stage_model_names["spec"],
+            builder_model_name=stage_model_names["builder"],
+            review_model_name=stage_model_names["review"],
+            approver_model_name=stage_model_names["approver"],
+            progress_fn=output_fn,
+            trace_path=trace_path,
             github_token=settings.github_token,
             base_ref=f"origin/{policy.default_branch}",
             dry_run=args.dry_run,
@@ -527,6 +581,7 @@ def _resume_command(
         policy=policy,
         workspace_root=workspace_root,
         worktree_manager=worktree_manager,
+        command_runner=command_runner,
         dry_run=args.dry_run,
         keep_worktree=args.keep_worktree,
         output_fn=output_fn,

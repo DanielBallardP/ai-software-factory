@@ -12,8 +12,10 @@ from software_factory.sandbox import (
     SandboxSecurityError,
     WorktreeManager,
     branch_name_for_issue,
+    build_dependency_sync_command,
     build_docker_command,
     resolve_safe_path,
+    venv_volume_name,
 )
 
 # --- 1. resolve_safe_path security boundary ---
@@ -125,6 +127,58 @@ def test_build_docker_command_omits_network_none_when_disabled(tmp_path: Path) -
         container_name="asf-net",
     )
     assert "--network" not in cmd
+
+
+def test_dependency_sync_command_and_runner_policy_gating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vol = venv_volume_name(tmp_path)
+    assert vol.startswith("asf-venv-")
+    assert vol == venv_volume_name(tmp_path)
+
+    disabled_runner = DockerCommandRunner(
+        SandboxPolicy(image="asf-test:latest", allow_dependency_install=False)
+    )
+    with pytest.raises(SandboxError, match="allow_dependency_install"):
+        disabled_runner.sync_dependencies(workdir=tmp_path, timeout_s=60)
+
+    enabled_policy = SandboxPolicy(
+        image="asf-test:latest",
+        network_disabled=True,
+        allow_dependency_install=True,
+    )
+    sync_cmd = build_dependency_sync_command(
+        policy=enabled_policy,
+        workdir=tmp_path,
+        container_name="asf-deps-1",
+        venv_volume=vol,
+    )
+    assert "--network" not in sync_cmd
+    assert "UV_OFFLINE=0" in sync_cmd
+    assert "UV_NO_SYNC=0" in sync_cmd
+    assert f"{vol}:/opt/venv:rw" in sync_cmd
+    assert sync_cmd[-3:] == ["sh", "-c", "uv sync --no-install-project --inexact"]
+
+    recorded: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        recorded.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd, returncode=0, stdout="synced\n", stderr=""
+        )
+
+    monkeypatch.setattr(sandbox_module.subprocess, "run", fake_run)
+    enabled_runner = DockerCommandRunner(enabled_policy)
+
+    sync_res = enabled_runner.sync_dependencies(workdir=tmp_path, timeout_s=120)
+    assert sync_res.passed is True
+    assert "--network" not in recorded[0]
+
+    # Normal run() still uses --network=none while sharing the per-worktree venv volume
+    run_res = enabled_runner.run("uv run pytest -v", workdir=tmp_path, timeout_s=60)
+    assert run_res.passed is True
+    assert "--network" in recorded[1]
+    assert f"{vol}:/opt/venv:rw" in recorded[1]
 
 
 # --- 4. DockerCommandRunner (offline via monkeypatched subprocess.run) ---
@@ -308,11 +362,11 @@ def test_push_branch_disables_credential_helper_and_redacts_token_on_error(
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     secret_token = "ghp_super_secret_push_token"
-    captured_cmd: list[str] = []
+    captured_cmds: list[list[str]] = []
     captured_env: dict[str, str] = {}
 
-    def fake_push(cmd, **kwargs):
-        captured_cmd.extend(cmd)
+    def fake_git(cmd, **kwargs):
+        captured_cmds.append(list(cmd))
         captured_env.update(kwargs.get("env") or {})
         # Simulate git echoing the command/auth header in stderr on failure
         return subprocess.CompletedProcess(
@@ -322,20 +376,65 @@ def test_push_branch_disables_credential_helper_and_redacts_token_on_error(
             stderr=f"fatal: failed with {' '.join(cmd)} and {secret_token}",
         )
 
-    monkeypatch.setattr(sandbox_module.subprocess, "run", fake_push)
+    monkeypatch.setattr(sandbox_module.subprocess, "run", fake_git)
     manager = WorktreeManager(git_repo, tmp_path / "worktrees")
 
     with pytest.raises(SandboxError) as exc_info:
         manager.push_branch(git_repo, "factory/issue-1", token=secret_token)
 
-    # Disables inherited credential helpers (e.g. Windows GCM) & terminal prompts
-    assert captured_cmd[:3] == ["git", "-c", "credential.helper="]
+    # First call best-effort fetches existing remote branch; second pushes with lease
+    assert len(captured_cmds) == 2
+    fetch_cmd, push_cmd = captured_cmds
+    assert "fetch" in fetch_cmd
+    assert push_cmd[:3] == ["git", "-c", "credential.helper="]
+    assert "push" in push_cmd
     assert captured_env.get("GIT_TERMINAL_PROMPT") == "0"
 
     error_text = str(exc_info.value)
     assert error_text.startswith("git push failed (exit code 128):")
     assert secret_token not in error_text
     assert "***" in error_text
+
+
+def test_push_branch_overwrites_existing_unfetched_remote_branch_without_stale_info(
+    tmp_path: Path,
+) -> None:
+    """Re-running an issue whose remote branch already exists must not fail stale."""
+    origin = tmp_path / "origin.git"
+    origin.mkdir()
+    _git(origin, "init", "--bare", "-b", "main")
+
+    seed = tmp_path / "seed"
+    _git(tmp_path, "clone", str(origin), str(seed))
+    _git(seed, "checkout", "-b", "main")
+    _git(seed, "config", "user.name", "Test Bot")
+    _git(seed, "config", "user.email", "test@example.com")
+    (seed / "app.py").write_text("V = 1\n", encoding="utf-8")
+    _git(seed, "add", "app.py")
+    _git(seed, "commit", "-m", "initial")
+    _git(seed, "push", "-u", "origin", "main")
+
+    # Pre-create an existing remote factory branch from a prior run
+    _git(seed, "checkout", "-b", "factory/issue-1-retest")
+    (seed / "app.py").write_text("V = 2\n", encoding="utf-8")
+    _git(seed, "add", "app.py")
+    _git(seed, "commit", "-m", "prior attempt")
+    _git(seed, "push", "origin", "factory/issue-1-retest")
+
+    # Fresh clone synced only to main (no local remote-tracking ref for issue-1 branch)
+    base_repo = tmp_path / "base"
+    manager = WorktreeManager(base_repo, tmp_path / "worktrees")
+    manager.ensure_base_clone(str(origin), default_branch="main")
+    _git(base_repo, "config", "user.name", "Test Bot")
+    _git(base_repo, "config", "user.email", "test@example.com")
+
+    wt = manager.create_worktree(1, "retest", base_ref="origin/main")
+    (wt.path / "app.py").write_text("V = 3\n", encoding="utf-8")
+    assert manager.commit_all(wt.path, "feat: new attempt") is True
+
+    # Must fetch remote branch ref and push cleanly without `(stale info)`
+    manager.push_branch(wt.path, wt.branch)
+    manager.remove_worktree(wt.path)
 
 
 def test_ensure_base_clone_syncs_working_tree_with_origin(tmp_path: Path) -> None:

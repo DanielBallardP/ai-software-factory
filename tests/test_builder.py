@@ -435,3 +435,51 @@ def test_run_builder_validates_inputs_and_wraps_model_failures(worktree: Path) -
             runner=runner,
             model=bad_type_model,
         )
+
+
+def test_run_builder_streams_progress_and_writes_jsonl_trace(
+    worktree: Path, tmp_path: Path
+) -> None:
+    import json
+
+    runner = FakeCommandRunner([])
+    model = FakeBuilderChatModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": "src/new.py", "content": "X = 1\n"},
+                        "id": "t1",
+                    }
+                ],
+            ),
+            AIMessage(content="Done writing src/new.py."),
+        ]
+    )
+    progress: list[str] = []
+    trace_file = tmp_path / "traces" / "issue-42.jsonl"
+
+    result = run_builder(
+        issue=_make_issue(),
+        spec=_ready_spec(),
+        worktree_root=worktree,
+        runner=runner,
+        model=model,
+        max_steps=10,
+        progress_fn=progress.append,
+        trace_path=trace_file,
+    )
+
+    assert result.hit_step_limit is False
+    assert any("write_file('src/new.py')" in line for line in progress)
+    assert any("Finished cleanly." in line for line in progress)
+
+    records = [
+        json.loads(line) for line in trace_file.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(records) == 2
+    assert records[0]["event"] == "builder_step"
+    assert records[0]["tool_calls"][0]["tool"] == "write_file"
+    assert records[1]["event"] == "builder_finished"

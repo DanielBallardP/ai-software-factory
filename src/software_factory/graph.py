@@ -9,7 +9,7 @@ Wires Stage 1 (Authorized Intake) -> Stage 2 (Spec-Writer + interrupt() sign-off
 """
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -136,6 +136,12 @@ class FactoryDependencies:
     approver_model: ApproverChatModel | None = None
     visual_probe: VisualProbe | None = None
     model_name: str = "unknown"
+    spec_model_name: str | None = None
+    builder_model_name: str | None = None
+    review_model_name: str | None = None
+    approver_model_name: str | None = None
+    progress_fn: Callable[[str], None] | None = None
+    trace_path: Path | None = None
     github_token: str = ""
     base_ref: str = "HEAD"
     merge_method: MergeMethod = "SQUASH"
@@ -256,6 +262,10 @@ def build_factory_graph(
     active_approver_model: ApproverChatModel = (
         deps.approver_model if deps.approver_model is not None else active_review_model
     )
+    spec_model_name = deps.spec_model_name or deps.model_name
+    builder_model_name = deps.builder_model_name or deps.model_name
+    review_model_name = deps.review_model_name or deps.model_name
+    approver_model_name = deps.approver_model_name or review_model_name
 
     # --- Stage 1 & 2 Nodes ---
 
@@ -300,7 +310,7 @@ def build_factory_graph(
                 issue=issue,
                 repo_root=base_repo,
                 model=deps.spec_model,
-                model_name=deps.model_name,
+                model_name=spec_model_name,
                 usage_out=usage_box,
             )
         except (SandboxError, SpecWriterError) as exc:
@@ -397,10 +407,13 @@ def build_factory_graph(
                 worktree_root=worktree_path,
                 runner=deps.command_runner,
                 model=deps.builder_model,
-                model_name=deps.model_name,
+                model_name=builder_model_name,
                 max_steps=deps.policy.budgets.max_builder_steps,
                 command_timeout_s=deps.policy.budgets.command_timeout_s,
+                allow_dependency_install=deps.policy.sandbox.allow_dependency_install,
                 feedback=feedback,
+                progress_fn=deps.progress_fn,
+                trace_path=deps.trace_path,
             )
             diff = deps.worktree_manager.get_diff(worktree_path)
         except (BuilderError, SandboxError) as exc:
@@ -515,7 +528,7 @@ def build_factory_graph(
                 diff=state.get("diff", ""),
                 gate_report=state.get("gate_report"),
                 model=active_review_model,
-                model_name=deps.model_name,
+                model_name=review_model_name,
             )
         except (ReviewerError, ValueError) as exc:
             return {"review_errors": [f"security_reviewer: {exc}"]}
@@ -532,7 +545,7 @@ def build_factory_graph(
                 diff=state.get("diff", ""),
                 gate_report=state.get("gate_report"),
                 model=active_review_model,
-                model_name=deps.model_name,
+                model_name=review_model_name,
                 builder_hit_step_limit=bool(state.get("builder_hit_step_limit", False)),
             )
         except (ReviewerError, ValueError) as exc:
@@ -565,7 +578,7 @@ def build_factory_graph(
                 gate_report=state.get("gate_report"),
                 visual_probe=probe_report,
                 model=active_review_model,
-                model_name=deps.model_name,
+                model_name=review_model_name,
             )
         except (ReviewerError, ValueError) as exc:
             return {
@@ -596,7 +609,7 @@ def build_factory_graph(
                     state.get("ui_ux_review"),
                 ],
                 model=active_review_model,
-                model_name=deps.model_name,
+                model_name=review_model_name,
             )
         except (ReviewerError, ValueError) as exc:
             return {"status": "escalated", "error": f"Review synthesizer failed: {exc}"}
@@ -669,7 +682,7 @@ def build_factory_graph(
             synthesized_review=state.get("synthesized_review"),
             deterministic_decision=det_decision,
             model=active_approver_model,
-            model_name=deps.model_name,
+            model_name=approver_model_name,
             reviewers_run=_active_reviewer_kinds(state),
         )
         return {

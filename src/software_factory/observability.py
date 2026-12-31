@@ -27,6 +27,7 @@ class ModelPricing:
 # Reference USD rates per 1M tokens (override via pricing_table as rates evolve).
 DEFAULT_MODEL_PRICING: dict[str, ModelPricing] = {
     "gemini-3.5-flash": ModelPricing(input_per_1m_usd=0.30, output_per_1m_usd=2.50),
+    "gemini-3.5-pro": ModelPricing(input_per_1m_usd=1.25, output_per_1m_usd=10.00),
     "gemini-2.5-flash": ModelPricing(input_per_1m_usd=0.30, output_per_1m_usd=2.50),
     "gemini-2.5-flash-lite": ModelPricing(
         input_per_1m_usd=0.10, output_per_1m_usd=0.40

@@ -13,13 +13,14 @@ intake:
 
 budgets:
   max_rework_iterations: 2
-  max_builder_steps: 25
+  max_builder_steps: 50
   max_issue_cost_usd: 2.00
   command_timeout_s: 120
 
 sandbox:
   image: "asf-project-assistant-sandbox:latest"
   network_disabled: true
+  allow_dependency_install: true
   memory_limit: "2g"
   cpu_limit: 2.0
 

@@ -50,7 +50,7 @@ class BudgetPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     max_rework_iterations: int = Field(default=2, ge=0, le=10)
-    max_builder_steps: int = Field(default=25, ge=1, le=100)
+    max_builder_steps: int = Field(default=25, ge=1, le=150)
     max_issue_cost_usd: float = Field(default=2.0, gt=0.0)
     command_timeout_s: int = Field(default=120, ge=5, le=900)
 
@@ -60,6 +60,7 @@ class SandboxPolicy(BaseModel):
 
     image: str = Field(min_length=1)
     network_disabled: bool = True
+    allow_dependency_install: bool = False
     memory_limit: str = Field(default="2g", min_length=2)
     cpu_limit: float = Field(default=2.0, gt=0.0)
 
@@ -195,6 +196,12 @@ class RuntimeSettings(BaseSettings):
     llm_api_key: str = "not-needed"
     llm_model: str = "google/gemma-4-12b-qat"
 
+    # Optional per-stage model overrides (default to llm_model when omitted/blank)
+    spec_model: str | None = None
+    builder_model: str | None = None
+    review_model: str | None = None
+    approver_model: str | None = None
+
     llm_timeout_s: float = Field(default=180.0, gt=0.0)
     llm_max_retries: int = Field(default=4, ge=0, le=10)
     llm_thinking_level: Literal["minimal", "low", "medium", "high", "xhigh"] | None = (
@@ -204,6 +211,28 @@ class RuntimeSettings(BaseSettings):
     github_token: str = ""
     workspace_dir: Path = Path(".factory")
     config_path: Path = Path("configs/project-assistant.yaml")
+
+    @field_validator(
+        "spec_model",
+        "builder_model",
+        "review_model",
+        "approver_model",
+        mode="before",
+    )
+    @classmethod
+    def normalize_optional_model_override(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        return value
+
+    def model_for_stage(
+        self,
+        stage: Literal["spec", "builder", "review", "approver"],
+    ) -> str:
+        """Return the configured model name for a pipeline stage."""
+        override = getattr(self, f"{stage}_model")
+        return override if override else self.llm_model.strip()
 
     @field_validator("llm_thinking_level", mode="before")
     @classmethod
