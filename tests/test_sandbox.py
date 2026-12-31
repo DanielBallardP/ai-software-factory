@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -282,6 +283,25 @@ def test_create_worktree_recovers_from_existing_stale_directory(
     assert second.branch == "factory/issue-42-second-attempt"
 
     manager.remove_worktree(second.path)
+
+
+def test_create_worktree_prunes_stale_metadata_after_manual_directory_deletion(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    manager = WorktreeManager(git_repo, tmp_path / "worktrees")
+
+    first = manager.create_worktree(42, "Same Title")
+    assert first.path.exists()
+
+    # Simulate manual out-of-band deletion of the worktree folder without git prune
+    shutil.rmtree(first.path)
+    assert not first.path.exists()
+
+    recreated = manager.create_worktree(42, "Same Title")
+    assert recreated.path.exists()
+    assert recreated.branch == first.branch
+
+    manager.remove_worktree(recreated.path)
 
 
 def test_push_branch_disables_credential_helper_and_redacts_token_on_error(

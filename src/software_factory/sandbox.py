@@ -319,6 +319,9 @@ class WorktreeManager:
 
         if target.exists():
             self.remove_worktree(target)
+        else:
+            # Prune stale worktree metadata if the directory was deleted out-of-band.
+            self._run_git(["worktree", "prune"], cwd=self._base_repo)
 
         self._run_git(
             ["worktree", "add", "-B", branch, str(target), base_ref],
