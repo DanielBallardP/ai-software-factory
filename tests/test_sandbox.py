@@ -358,6 +358,36 @@ def test_create_worktree_prunes_stale_metadata_after_manual_directory_deletion(
     manager.remove_worktree(recreated.path)
 
 
+def test_create_worktree_keyed_by_thread_id_isolates_concurrent_issue_runs(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    """Concurrent runs for the same issue with distinct thread_ids stay isolated."""
+    manager = WorktreeManager(git_repo, tmp_path / "worktrees")
+
+    wt1 = manager.create_worktree(42, "Fix race", thread_id="issue-42-aaa11111")
+    (wt1.path / "file_a.txt").write_text("from thread 1\n", encoding="utf-8")
+
+    wt2 = manager.create_worktree(42, "Fix race", thread_id="issue-42-bbb22222")
+    (wt2.path / "file_b.txt").write_text("from thread 2\n", encoding="utf-8")
+
+    assert wt1.path != wt2.path
+    assert wt1.path.name == "issue-42-aaa11111"
+    assert wt2.path.name == "issue-42-bbb22222"
+    assert wt1.branch == wt2.branch == "factory/issue-42-fix-race"
+    assert venv_volume_name(wt1.path) != venv_volume_name(wt2.path)
+
+    # First worktree is completely intact and both can commit independently
+    assert (wt1.path / "file_a.txt").read_text(encoding="utf-8") == "from thread 1\n"
+    assert not (wt1.path / "file_b.txt").exists()
+    assert (wt2.path / "file_b.txt").read_text(encoding="utf-8") == "from thread 2\n"
+    assert manager.commit_all(wt1.path, "feat: thread 1") is True
+    assert manager.commit_all(wt2.path, "feat: thread 2") is True
+    assert manager.get_head_sha(wt1.path) != manager.get_head_sha(wt2.path)
+
+    manager.remove_worktree(wt1.path)
+    manager.remove_worktree(wt2.path)
+
+
 def test_push_branch_disables_credential_helper_and_redacts_token_on_error(
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

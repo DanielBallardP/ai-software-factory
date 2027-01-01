@@ -18,6 +18,23 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ALLOWED_UI_HOSTS = frozenset({"127.0.0.1", "localhost"})
 
+LLMProvider = Literal["openai_compatible", "gemini"]
+ThinkingLevel = Literal["minimal", "low", "medium", "high", "xhigh"]
+PipelineStage = Literal["spec", "builder", "review", "approver"]
+_PIPELINE_STAGES: tuple[PipelineStage, ...] = ("spec", "builder", "review", "approver")
+
+
+class StageLLMConfig(BaseModel):
+    """Resolved LLM provider, endpoint, credentials, and model for one stage."""
+
+    model_config = ConfigDict(frozen=True)
+
+    provider: LLMProvider
+    model: str
+    base_url: str
+    api_key: str
+    thinking_level: ThinkingLevel | None = None
+
 
 class IntakePolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -198,22 +215,39 @@ class RuntimeSettings(BaseSettings):
         extra="ignore",
     )
 
-    llm_provider: Literal["openai_compatible", "gemini"] = "openai_compatible"
+    llm_provider: LLMProvider = "openai_compatible"
     llm_base_url: str = "http://localhost:1234/v1"
     llm_api_key: str = "not-needed"
     llm_model: str = "google/gemma-4-12b-qat"
 
-    # Optional per-stage model overrides (default to llm_model when omitted/blank)
+    # Optional per-stage model & provider overrides (fall back to llm_* when omitted)
     spec_model: str | None = None
+    spec_provider: LLMProvider | None = None
+    spec_base_url: str | None = None
+    spec_api_key: str | None = None
+    spec_thinking_level: ThinkingLevel | None = None
+
     builder_model: str | None = None
+    builder_provider: LLMProvider | None = None
+    builder_base_url: str | None = None
+    builder_api_key: str | None = None
+    builder_thinking_level: ThinkingLevel | None = None
+
     review_model: str | None = None
+    review_provider: LLMProvider | None = None
+    review_base_url: str | None = None
+    review_api_key: str | None = None
+    review_thinking_level: ThinkingLevel | None = None
+
     approver_model: str | None = None
+    approver_provider: LLMProvider | None = None
+    approver_base_url: str | None = None
+    approver_api_key: str | None = None
+    approver_thinking_level: ThinkingLevel | None = None
 
     llm_timeout_s: float = Field(default=180.0, gt=0.0)
     llm_max_retries: int = Field(default=4, ge=0, le=10)
-    llm_thinking_level: Literal["minimal", "low", "medium", "high", "xhigh"] | None = (
-        None
-    )
+    llm_thinking_level: ThinkingLevel | None = None
 
     github_token: str = ""
     workspace_dir: Path = Path(".factory")
@@ -224,30 +258,63 @@ class RuntimeSettings(BaseSettings):
         "builder_model",
         "review_model",
         "approver_model",
+        "spec_base_url",
+        "builder_base_url",
+        "review_base_url",
+        "approver_base_url",
+        "spec_api_key",
+        "builder_api_key",
+        "review_api_key",
+        "approver_api_key",
         mode="before",
     )
     @classmethod
-    def normalize_optional_model_override(cls, value: object) -> object:
+    def normalize_optional_str_override(cls, value: object) -> object:
         if isinstance(value, str):
             cleaned = value.strip()
             return cleaned or None
         return value
 
-    def model_for_stage(
-        self,
-        stage: Literal["spec", "builder", "review", "approver"],
-    ) -> str:
-        """Return the configured model name for a pipeline stage."""
-        override = getattr(self, f"{stage}_model")
-        return override if override else self.llm_model.strip()
-
-    @field_validator("llm_thinking_level", mode="before")
+    @field_validator(
+        "llm_thinking_level",
+        "spec_thinking_level",
+        "builder_thinking_level",
+        "review_thinking_level",
+        "approver_thinking_level",
+        "spec_provider",
+        "builder_provider",
+        "review_provider",
+        "approver_provider",
+        mode="before",
+    )
     @classmethod
-    def normalize_thinking_level(cls, value: object) -> object:
+    def normalize_optional_lower_override(cls, value: object) -> object:
         if isinstance(value, str):
             cleaned = value.strip().lower()
             return cleaned or None
         return value
+
+    def model_for_stage(self, stage: PipelineStage) -> str:
+        """Return the configured model name for a pipeline stage."""
+        override = getattr(self, f"{stage}_model")
+        return override if override else self.llm_model.strip()
+
+    def llm_config_for_stage(self, stage: PipelineStage) -> StageLLMConfig:
+        """Resolve effective provider, model, base_url, api_key, thinking for stage."""
+        provider = getattr(self, f"{stage}_provider") or self.llm_provider
+        model = self.model_for_stage(stage)
+        base_url = getattr(self, f"{stage}_base_url") or self.llm_base_url.strip()
+        api_key = getattr(self, f"{stage}_api_key") or self.llm_api_key
+        thinking = getattr(self, f"{stage}_thinking_level")
+        if thinking is None:
+            thinking = self.llm_thinking_level
+        return StageLLMConfig(
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            thinking_level=thinking,
+        )
 
     @model_validator(mode="after")
     def validate_provider_credentials(self) -> "RuntimeSettings":
@@ -255,6 +322,16 @@ class RuntimeSettings(BaseSettings):
             not self.llm_api_key or self.llm_api_key == "not-needed"
         ):
             raise ValueError("ASF_LLM_API_KEY is required when ASF_LLM_PROVIDER=gemini")
+        for stage in _PIPELINE_STAGES:
+            cfg = self.llm_config_for_stage(stage)
+            if cfg.provider == "gemini" and (
+                not cfg.api_key or cfg.api_key == "not-needed"
+            ):
+                stage_upper = stage.upper()
+                raise ValueError(
+                    f"ASF_{stage_upper}_API_KEY (or ASF_LLM_API_KEY) is required "
+                    f"when ASF_{stage_upper}_PROVIDER=gemini"
+                )
         return self
 
 

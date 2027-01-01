@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -463,10 +464,22 @@ def build_factory_graph(
 
     # --- Stage 3 & 3.5 Nodes ---
 
-    def setup_worktree_node(state: FactoryState) -> dict[str, Any]:
+    def setup_worktree_node(
+        state: FactoryState,
+        config: RunnableConfig | None = None,
+    ) -> dict[str, Any]:
         issue = state["issue"]
         spec = state["spec"]
         prev_base_sha = state.get("base_sha", "")
+        configurable = (
+            config.get("configurable", {}) if isinstance(config, dict) else {}
+        )
+        raw_tid = configurable.get("thread_id")
+        thread_id = (
+            str(raw_tid).strip()
+            if isinstance(raw_tid, str) and raw_tid.strip()
+            else None
+        )
         try:
             base_repo = deps.worktree_manager.ensure_base_clone(
                 deps.policy.clone_url,
@@ -501,6 +514,7 @@ def build_factory_graph(
                 issue.number,
                 issue.title,
                 base_ref=deps.base_ref,
+                thread_id=thread_id,
             )
         except SandboxError as exc:
             return {"status": "escalated", "error": str(exc)}
@@ -542,6 +556,20 @@ def build_factory_graph(
         ):
             approved_dependencies.extend(spec.requested_dependencies)
 
+        cost_report = state.get("cost_report")
+        spent_so_far = cost_report.total_cost_usd if cost_report is not None else 0.0
+        remaining_budget = deps.policy.budgets.max_issue_cost_usd - spent_so_far
+        if remaining_budget <= 0.0:
+            return {
+                "builder_hit_budget_limit": True,
+                "status": "escalated",
+                "error": (
+                    "Issue cost budget "
+                    f"(${deps.policy.budgets.max_issue_cost_usd:.2f}) was reached "
+                    "before Builder started."
+                ),
+            }
+
         try:
             result = run_builder(
                 issue=issue,
@@ -554,6 +582,7 @@ def build_factory_graph(
                 command_timeout_s=deps.policy.budgets.command_timeout_s,
                 allow_dependency_install=deps.policy.sandbox.allow_dependency_install,
                 approved_dependencies=approved_dependencies,
+                remaining_budget_usd=remaining_budget,
                 feedback=feedback,
                 existing_diff=state.get("diff") or None,
                 progress_fn=deps.progress_fn,
@@ -566,9 +595,15 @@ def build_factory_graph(
         update: dict[str, Any] = {
             "builder_notes": result.notes,
             "builder_hit_step_limit": result.hit_step_limit,
+            "builder_hit_budget_limit": result.hit_budget_limit,
             "diff": diff,
-            "status": "building",
+            "status": "escalated" if result.hit_budget_limit else "building",
         }
+        if result.hit_budget_limit:
+            update["error"] = (
+                "Builder stopped mid-loop because issue cost budget "
+                f"(${deps.policy.budgets.max_issue_cost_usd:.2f}) was reached."
+            )
         if result.usage is not None:
             update["cost_report"] = RunCostReport(entries=[result.usage])
         return update

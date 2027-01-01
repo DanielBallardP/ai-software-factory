@@ -361,6 +361,7 @@ class FactoryState(TypedDict, total=False):
     head_sha: str
     builder_notes: str
     builder_hit_step_limit: bool
+    builder_hit_budget_limit: bool
     gate_report: GateReport
     visual_probe: VisualProbeReport | None
     security_review: ReviewerOutput | None

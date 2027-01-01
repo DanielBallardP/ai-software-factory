@@ -92,6 +92,7 @@ class BuilderResult(BaseModel):
     notes: str = Field(min_length=1)
     steps_used: int = Field(ge=1)
     hit_step_limit: bool = False
+    hit_budget_limit: bool = False
     usage: StageUsage | None = None
 
 
@@ -314,6 +315,7 @@ def run_builder(
     command_timeout_s: int = _DEFAULT_COMMAND_TIMEOUT_S,
     allow_dependency_install: bool = False,
     approved_dependencies: Sequence[str] = (),
+    remaining_budget_usd: float | None = None,
     feedback: str | None = None,
     existing_diff: str | None = None,
     progress_fn: Callable[[str], None] | None = None,
@@ -326,6 +328,8 @@ def run_builder(
         raise ValueError("max_steps must be at least 1")
     if command_timeout_s < 1:
         raise ValueError("command_timeout_s must be at least 1")
+    if remaining_budget_usd is not None and remaining_budget_usd < 0.0:
+        raise ValueError("remaining_budget_usd must be non-negative")
 
     meter = StageMeter(stage="builder", model=model_name)
     tools = build_builder_tools(
@@ -455,6 +459,37 @@ def run_builder(
                 "tool_calls": step_events,
             },
         )
+        if (
+            remaining_budget_usd is not None
+            and meter.current_cost_usd() >= remaining_budget_usd
+        ):
+            spent = meter.current_cost_usd()
+            if progress_fn is not None:
+                progress_fn(
+                    f"[Builder {step}/{max_steps}] Reached USD budget cap "
+                    f"(${spent:.4f} >= ${remaining_budget_usd:.4f}); stopping."
+                )
+            _append_trace_event(
+                trace_path,
+                {
+                    "event": "builder_budget_exceeded",
+                    "step": step,
+                    "max_steps": max_steps,
+                    "spent_usd": spent,
+                    "remaining_budget_usd": remaining_budget_usd,
+                },
+            )
+            return BuilderResult(
+                notes=(
+                    f"Builder stopped at step {step}/{max_steps}: remaining USD "
+                    f"budget (${remaining_budget_usd:.4f}) reached "
+                    f"(spent ${spent:.4f})."
+                ),
+                steps_used=step,
+                hit_step_limit=False,
+                hit_budget_limit=True,
+                usage=meter.finish(),
+            )
 
     if progress_fn is not None:
         progress_fn(f"[Builder {max_steps}/{max_steps}] Reached max_steps limit.")

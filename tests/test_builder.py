@@ -582,3 +582,58 @@ def test_run_builder_loop_guard_warns_on_repeated_readonly_calls_and_resets_afte
     assert "[Loop guard:" not in str(tool_msgs[0].content)
     assert "[Loop guard:" in str(tool_msgs[1].content)
     assert "[Loop guard:" not in str(tool_msgs[3].content)
+
+
+def test_run_builder_aborts_mid_loop_when_usd_budget_is_reached(
+    worktree: Path, tmp_path: Path
+) -> None:
+    """Builder must stop between steps as soon as spend reaches remaining_budget_usd."""
+    trace_file = tmp_path / "trace.jsonl"
+    runner = FakeCommandRunner([])
+    model = FakeBuilderChatModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": "src/app.py", "content": "VALUE = 2\n"},
+                        "id": "b1",
+                    }
+                ],
+                # gemini-3.5-flash: 100k in ($0.03) + 10k out ($0.025) = $0.055
+                usage_metadata={
+                    "input_tokens": 100_000,
+                    "output_tokens": 10_000,
+                    "total_tokens": 110_000,
+                },
+            ),
+            AIMessage(content="Should NEVER be called because budget was hit!"),
+        ]
+    )
+
+    result = run_builder(
+        issue=_make_issue(),
+        spec=_ready_spec(),
+        worktree_root=worktree,
+        runner=runner,
+        model=model,
+        model_name="gemini-3.5-flash",
+        max_steps=10,
+        remaining_budget_usd=0.05,
+        trace_path=trace_file,
+    )
+
+    assert result.hit_budget_limit is True
+    assert result.hit_step_limit is False
+    assert result.steps_used == 1
+    assert len(model.calls_history) == 1
+    assert "budget" in result.notes.lower()
+    # Edit from step 1 is preserved in worktree for escalation draft PR
+    assert (worktree / "src" / "app.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+
+    events = [
+        __import__("json").loads(line)["event"]
+        for line in trace_file.read_text(encoding="utf-8").splitlines()
+    ]
+    assert "builder_budget_exceeded" in events

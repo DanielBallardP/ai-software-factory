@@ -14,8 +14,10 @@ from langgraph.types import Command
 from pydantic import ValidationError
 
 from software_factory.config import (
+    PipelineStage,
     RepoPolicyConfig,
     RuntimeSettings,
+    StageLLMConfig,
     load_repo_policy,
 )
 from software_factory.github_client import GitHubClientError, RestGitHubClient
@@ -375,23 +377,34 @@ def _handle_interrupts(
 def _build_stage_models(
     settings: RuntimeSettings,
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """Build per-stage chat models, reusing instances for identical model names."""
-    default_model_name = settings.llm_model.strip()
-    names = {
-        "spec": settings.model_for_stage("spec"),
-        "builder": settings.model_for_stage("builder"),
-        "review": settings.model_for_stage("review"),
-        "approver": settings.model_for_stage("approver"),
-    }
-    cache: dict[str, Any] = {}
+    """Build per-stage chat models, reusing instances for identical stage configs."""
+    default_cfg = StageLLMConfig(
+        provider=settings.llm_provider,
+        model=settings.llm_model.strip(),
+        base_url=settings.llm_base_url.strip(),
+        api_key=settings.llm_api_key,
+        thinking_level=settings.llm_thinking_level,
+    )
+    stages: tuple[PipelineStage, ...] = ("spec", "builder", "review", "approver")
+    configs = {stage: settings.llm_config_for_stage(stage) for stage in stages}
+    names = {stage: cfg.model for stage, cfg in configs.items()}
+
+    cache: dict[StageLLMConfig, Any] = {}
     models: dict[str, Any] = {}
-    for stage, name in names.items():
-        if name not in cache:
-            if name == default_model_name:
-                cache[name] = build_chat_model(settings)
+    for stage, cfg in configs.items():
+        if cfg not in cache:
+            if cfg == default_cfg:
+                cache[cfg] = build_chat_model(settings)
+            elif (
+                cfg.provider == default_cfg.provider
+                and cfg.base_url == default_cfg.base_url
+                and cfg.api_key == default_cfg.api_key
+                and cfg.thinking_level == default_cfg.thinking_level
+            ):
+                cache[cfg] = build_chat_model(settings, model_override=cfg.model)
             else:
-                cache[name] = build_chat_model(settings, model_override=name)
-        models[stage] = cache[name]
+                cache[cfg] = build_chat_model(settings, stage_config=cfg)
+        models[stage] = cache[cfg]
     return models, names
 
 
