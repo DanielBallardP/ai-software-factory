@@ -38,7 +38,19 @@ _GERMAN_TRANSLITERATION = str.maketrans(
     }
 )
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_THREAD_DIR_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_BRANCH_LEN = 60
+_MAX_THREAD_DIR_LEN = 80
+
+
+def _safe_worktree_dir_name(thread_id: str) -> str:
+    """Convert a LangGraph thread_id into a safe single-segment directory name."""
+    cleaned = _THREAD_DIR_SAFE_RE.sub("-", thread_id.strip()).strip(".-")
+    if not cleaned or cleaned in {".", ".."}:
+        raise SandboxSecurityError(
+            f"Invalid thread_id for worktree path: {thread_id!r}"
+        )
+    return cleaned[:_MAX_THREAD_DIR_LEN].rstrip(".-") or "thread"
 
 
 class SandboxError(Exception):
@@ -450,10 +462,24 @@ class WorktreeManager:
         title: str,
         *,
         base_ref: str = "HEAD",
+        thread_id: str | None = None,
     ) -> WorktreeInfo:
-        """Create an isolated worktree and branch for one GitHub issue."""
+        """Create an isolated worktree for one GitHub issue (or thread_id).
+
+        When `thread_id` is provided, the worktree directory is keyed by `thread_id`
+        and checked out in detached-HEAD mode so multiple runs on the same issue can
+        coexist with separate directories and Docker venv volumes without hitting
+        Git's single-checkout-per-branch restriction. `push_branch()` still pushes
+        `HEAD:refs/heads/{branch}` to preserve idempotent PR updates.
+        """
         branch = branch_name_for_issue(issue_number, title)
-        target = self._worktrees_dir / f"issue-{issue_number}"
+        use_thread_isolation = bool(thread_id and thread_id.strip())
+        dir_name = (
+            _safe_worktree_dir_name(thread_id)
+            if use_thread_isolation and thread_id is not None
+            else f"issue-{issue_number}"
+        )
+        target = self._worktrees_dir / dir_name
         self._worktrees_dir.mkdir(parents=True, exist_ok=True)
 
         if target.exists():
@@ -462,10 +488,16 @@ class WorktreeManager:
             # Prune stale worktree metadata if the directory was deleted out-of-band.
             self._run_git(["worktree", "prune"], cwd=self._base_repo)
 
-        self._run_git(
-            ["worktree", "add", "-B", branch, str(target), base_ref],
-            cwd=self._base_repo,
-        )
+        if use_thread_isolation:
+            self._run_git(
+                ["worktree", "add", "--detach", str(target), base_ref],
+                cwd=self._base_repo,
+            )
+        else:
+            self._run_git(
+                ["worktree", "add", "-B", branch, str(target), base_ref],
+                cwd=self._base_repo,
+            )
         return WorktreeInfo(issue_number=issue_number, branch=branch, path=target)
 
     def get_head_sha(self, repo_path: Path) -> str:

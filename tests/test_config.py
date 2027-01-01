@@ -151,6 +151,47 @@ def test_runtime_settings_per_stage_model_routing_and_normalization():
     assert settings.model_for_stage("approver") == "gemini-2.5-flash-lite"
 
 
+def test_runtime_settings_mixed_per_stage_provider_routing_and_validation():
+    # Default local LM Studio + cloud Gemini override strictly for Builder
+    settings = RuntimeSettings(
+        llm_provider="openai_compatible",
+        llm_base_url="http://localhost:1234/v1",
+        llm_api_key="not-needed",
+        llm_model="google/gemma-4-12b-qat",
+        builder_provider="GEMINI",
+        builder_api_key="AIza-builder-secret",
+        builder_model="gemini-4-helium",
+        builder_thinking_level="MEDIUM",
+        review_base_url="http://127.0.0.1:8080/v1",
+        _env_file=None,
+    )
+
+    spec_cfg = settings.llm_config_for_stage("spec")
+    assert spec_cfg.provider == "openai_compatible"
+    assert spec_cfg.base_url == "http://localhost:1234/v1"
+    assert spec_cfg.model == "google/gemma-4-12b-qat"
+
+    builder_cfg = settings.llm_config_for_stage("builder")
+    assert builder_cfg.provider == "gemini"
+    assert builder_cfg.api_key == "AIza-builder-secret"
+    assert builder_cfg.model == "gemini-4-helium"
+    assert builder_cfg.thinking_level == "medium"
+
+    review_cfg = settings.llm_config_for_stage("review")
+    assert review_cfg.provider == "openai_compatible"
+    assert review_cfg.base_url == "http://127.0.0.1:8080/v1"
+
+    # Cloud stage override without any real API key fails closed at startup
+    with pytest.raises(ValidationError, match="ASF_BUILDER_API_KEY"):
+        RuntimeSettings(
+            llm_provider="openai_compatible",
+            llm_api_key="not-needed",
+            builder_provider="gemini",
+            builder_model="gemini-4-helium",
+            _env_file=None,
+        )
+
+
 def test_ui_review_policy_allows_loopback_and_omission_on_repo_policy():
     policy = UIReviewPolicy(
         watch_paths=["  src/static/**  "],

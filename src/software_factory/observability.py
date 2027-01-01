@@ -218,6 +218,22 @@ class StageMeter:
         self._input_tokens += input_tokens
         self._output_tokens += output_tokens
 
+    def current_cost_usd(
+        self,
+        *,
+        pricing_table: Mapping[str, ModelPricing] | None = None,
+        fallback_pricing: ModelPricing | None = None,
+    ) -> float:
+        """Return cumulative USD cost accrued so far in this stage."""
+        cost_usd, _ = estimate_cost_usd(
+            model=self._model,
+            input_tokens=self._input_tokens,
+            output_tokens=self._output_tokens,
+            pricing_table=pricing_table,
+            fallback_pricing=fallback_pricing,
+        )
+        return cost_usd
+
     def finish(
         self,
         *,

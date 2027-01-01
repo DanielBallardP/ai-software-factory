@@ -145,3 +145,32 @@ def test_build_chat_model_supports_stage_model_override() -> None:
 
     with pytest.raises(ValueError, match="ASF_LLM_MODEL"):
         build_chat_model(settings, model_override="   ")
+
+
+def test_build_chat_model_supports_mixed_local_and_cloud_stage_configs() -> None:
+    settings = RuntimeSettings(
+        llm_provider="openai_compatible",
+        llm_base_url="http://localhost:1234/v1",
+        llm_api_key="not-needed",
+        llm_model="google/gemma-4-12b-qat",
+        builder_provider="gemini",
+        builder_api_key="AIza-builder-key",
+        builder_model="gemini-4-helium",
+        builder_thinking_level="high",
+        _env_file=None,
+    )
+
+    spec_model = build_chat_model(
+        settings, stage_config=settings.llm_config_for_stage("spec")
+    )
+    builder_model = build_chat_model(
+        settings, stage_config=settings.llm_config_for_stage("builder")
+    )
+
+    assert isinstance(spec_model, ChatOpenAI)
+    assert spec_model.model_name == "google/gemma-4-12b-qat"
+    assert isinstance(builder_model, ChatGoogleGenerativeAI)
+    assert builder_model.model == "gemini-4-helium"
+    assert builder_model.reasoning_effort == "high"
+    assert builder_model.google_api_key is not None
+    assert builder_model.google_api_key.get_secret_value() == "AIza-builder-key"
