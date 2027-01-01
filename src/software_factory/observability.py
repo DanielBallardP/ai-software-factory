@@ -10,7 +10,7 @@ import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -344,6 +344,7 @@ def append_run_audit_log(
     hitl_approved_by: str | None = None,
     pr_number: int | None = None,
     pr_url: str | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Append one structured JSONL provenance & telemetry record for an issue run."""
     if issue_number < 1:
@@ -404,6 +405,7 @@ def append_run_audit_log(
         "hitl_approved_by": hitl_approved_by,
         "pr_number": pr_number,
         "pr_url": pr_url,
+        "dry_run": bool(dry_run),
         "status": status,
         "rework_iterations": rework_iterations,
         "cost_usd": report.total_cost_usd,
@@ -529,6 +531,7 @@ class OutcomeEconomics:
     cost_per_merged_pr_usd: float | None
     mean_time_to_merge_s: float | None
     reconciled_new_outcomes: int = 0
+    excluded_dry_runs: int = 0
 
 
 def compute_outcome_economics(
@@ -536,14 +539,22 @@ def compute_outcome_economics(
     *,
     repo: str | None = None,
     reconciled_new_outcomes: int = 0,
+    include_dry_runs: bool = False,
 ) -> OutcomeEconomics:
     """Compute true merge rate, mean rework, and USD cost per merged PR."""
-    run_rows = [
+    all_repo_runs = [
         row
         for row in records
         if row.get("record_type", "run") == "run"
         and (repo is None or row.get("repo") == repo)
     ]
+    if include_dry_runs:
+        run_rows = all_repo_runs
+        excluded_dry_runs = 0
+    else:
+        run_rows = [row for row in all_repo_runs if row.get("dry_run") is not True]
+        excluded_dry_runs = len(all_repo_runs) - len(run_rows)
+
     outcome_rows = [
         row
         for row in records
@@ -630,7 +641,11 @@ def compute_outcome_economics(
         cost_per_merged_pr_usd=cost_per_merged,
         mean_time_to_merge_s=mean_ttm,
         reconciled_new_outcomes=reconciled_new_outcomes,
+        excluded_dry_runs=excluded_dry_runs,
     )
+
+
+DEFAULT_REVERT_WINDOW_DAYS = 30
 
 
 def reconcile_ledger(
@@ -639,13 +654,29 @@ def reconcile_ledger(
     repo: str,
     default_branch: str,
     github_client: Any,
+    revert_window_days: int = DEFAULT_REVERT_WINDOW_DAYS,
+    include_dry_runs: bool = False,
+    now_utc: datetime | None = None,
 ) -> OutcomeEconomics:
-    """Query GitHub for PR outcomes, append changed states, and compute economics."""
+    """Query GitHub for PR outcomes, append changed states, and compute economics.
+
+    Settled PRs (`closed_unmerged`, `reverted`, or `merged` older than
+    `revert_window_days`) require zero GitHub API calls. Already-merged PRs inside
+    the revert window reuse their immutable ledger metadata (`merged_at`,
+    `merge_commit_sha`) instead of re-querying `GET /pulls/{n}`.
+    """
+    if revert_window_days < 0:
+        raise ValueError("revert_window_days must be non-negative")
+
     records = load_ledger_records(log_path)
+    effective_now = now_utc if now_utc is not None else datetime.now(UTC)
+    revert_cutoff = effective_now - timedelta(days=revert_window_days)
 
     pr_meta: dict[int, dict[str, Any]] = {}
     for row in records:
         if row.get("record_type", "run") != "run" or row.get("repo") != repo:
+            continue
+        if not include_dry_runs and row.get("dry_run") is True:
             continue
         pr_num = row.get("pr_number")
         if not isinstance(pr_num, int) or pr_num < 1:
@@ -662,26 +693,68 @@ def reconcile_ledger(
             existing["thread_id"] = row.get("thread_id") or existing["thread_id"]
             existing["pr_url"] = row.get("pr_url") or existing["pr_url"]
 
-    latest_outcomes: dict[int, str] = {}
+    latest_outcome_rows: dict[int, Mapping[str, Any]] = {}
     for row in records:
         if row.get("record_type") != "outcome" or row.get("repo") != repo:
             continue
         pr_num = row.get("pr_number")
         outcome = row.get("outcome")
         if isinstance(pr_num, int) and isinstance(outcome, str):
-            latest_outcomes[pr_num] = outcome
+            latest_outcome_rows[pr_num] = row
 
     live_statuses: dict[int, PullRequestStatus] = {}
     earliest_merged_at: str | None = None
+
+    def _track_revert_window(merged_at_str: str | None) -> bool:
+        nonlocal earliest_merged_at
+        if revert_window_days == 0 or not merged_at_str:
+            return False
+        merged_dt = _parse_iso_timestamp(merged_at_str)
+        if merged_dt is not None and merged_dt < revert_cutoff:
+            return False
+        if earliest_merged_at is None or merged_at_str < earliest_merged_at:
+            earliest_merged_at = merged_at_str
+        return True
+
     for pr_num in sorted(pr_meta):
-        if latest_outcomes.get(pr_num) in {"closed_unmerged", "reverted"}:
+        latest_row = latest_outcome_rows.get(pr_num)
+        latest_status = (
+            str(latest_row.get("outcome")) if latest_row is not None else None
+        )
+        if latest_status in {"closed_unmerged", "reverted"}:
             continue
+
+        if latest_status == "merged" and latest_row is not None:
+            recorded_merged_at = latest_row.get("merged_at")
+            merged_at_str = (
+                recorded_merged_at if isinstance(recorded_merged_at, str) else None
+            )
+            if not _track_revert_window(merged_at_str):
+                # Older than revert_window_days (or revert check disabled): 0 API calls
+                continue
+            # Reuse immutable merge metadata from ledger instead of GET /pulls/{n}
+            live_statuses[pr_num] = PullRequestStatus(
+                number=pr_num,
+                url=(
+                    str(latest_row.get("pr_url") or "")
+                    or str(pr_meta[pr_num].get("pr_url") or "")
+                    or f"https://github.com/{repo}/pull/{pr_num}"
+                ),
+                state="closed",
+                merged=True,
+                merged_at=merged_at_str,
+                merge_commit_sha=(
+                    str(latest_row["merge_commit_sha"])
+                    if isinstance(latest_row.get("merge_commit_sha"), str)
+                    else None
+                ),
+            )
+            continue
+
         pr_status: PullRequestStatus = github_client.get_pull_request(pr_num)
         live_statuses[pr_num] = pr_status
-        if pr_status.merged_at and (
-            earliest_merged_at is None or pr_status.merged_at < earliest_merged_at
-        ):
-            earliest_merged_at = pr_status.merged_at
+        if pr_status.merged_at:
+            _track_revert_window(pr_status.merged_at)
 
     branch_commits: list[dict[str, str]] = []
     if earliest_merged_at is not None:
@@ -693,7 +766,8 @@ def reconcile_ledger(
     new_outcomes = 0
     for pr_num, pr_status in live_statuses.items():
         observed = detect_pr_outcome(pr_status, branch_commits=branch_commits)
-        if latest_outcomes.get(pr_num) == observed:
+        latest_row = latest_outcome_rows.get(pr_num)
+        if latest_row is not None and latest_row.get("outcome") == observed:
             continue
 
         meta = pr_meta[pr_num]
@@ -723,6 +797,7 @@ def reconcile_ledger(
         records,
         repo=repo,
         reconciled_new_outcomes=new_outcomes,
+        include_dry_runs=include_dry_runs,
     )
 
 
@@ -770,4 +845,6 @@ def format_economics_table(summary: OutcomeEconomics) -> str:
         f"Cost per merged PR:      {cost_per_merged}",
         f"New outcomes appended:   {summary.reconciled_new_outcomes}",
     ]
+    if summary.excluded_dry_runs > 0:
+        lines.append(f"Dry runs excluded:       {summary.excluded_dry_runs}")
     return "\n".join(lines)

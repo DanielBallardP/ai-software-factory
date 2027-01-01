@@ -477,3 +477,143 @@ def test_provenance_ledger_and_reconcile_append_only_outcome_economics(
         )
         == "open"
     )
+
+
+def test_reconcile_excludes_dry_runs_and_bounds_merged_pr_revert_window(
+    tmp_path: Path,
+) -> None:
+    """Dry runs do not skew economics; merged PRs skip redundant GET /pulls/{n}."""
+    from datetime import UTC, datetime
+
+    from software_factory.observability import append_outcome_record
+
+    ledger = tmp_path / "factory_runs.jsonl"
+    repo = "DanielBallardP/project-assistant"
+    now = datetime(2027, 4, 15, 12, 0, tzinfo=UTC)
+
+    def _cost(tokens: int) -> RunCostReport:
+        return RunCostReport(
+            entries=[
+                build_stage_usage(
+                    stage="builder",
+                    model="gemini-3.5-flash",
+                    input_tokens=tokens,
+                    output_tokens=0,
+                    latency_s=1.0,
+                )
+            ]
+        )
+
+    # 1. Dry-run record ($3.00) must NOT inflate production economics
+    dry_rec = append_run_audit_log(
+        ledger,
+        repo=repo,
+        issue_number=99,
+        status="pr_opened",
+        rework_iterations=2,
+        cost_report=_cost(10_000_000),
+        dry_run=True,
+    )
+    assert dry_rec["dry_run"] is True
+
+    # 2. Old merged PR (#1, merged 60 days ago -> outside 30-day revert window)
+    append_run_audit_log(
+        ledger,
+        repo=repo,
+        issue_number=1,
+        status="pr_opened",
+        rework_iterations=0,
+        cost_report=_cost(1_000_000),
+        pr_number=1,
+        pr_url=f"https://github.com/{repo}/pull/1",
+    )
+    append_outcome_record(
+        ledger,
+        repo=repo,
+        pr_number=1,
+        pr_url=f"https://github.com/{repo}/pull/1",
+        outcome="merged",
+        merged_at="2027-02-01T10:00:00Z",
+        merge_commit_sha="old_sha_1",
+        time_to_merge_s=120.0,
+    )
+
+    # 3. Recent merged PR (#2, merged 5d ago -> inside 30d window, later reverted)
+    append_run_audit_log(
+        ledger,
+        repo=repo,
+        issue_number=2,
+        status="pr_opened",
+        rework_iterations=0,
+        cost_report=_cost(1_000_000),
+        pr_number=2,
+        pr_url=f"https://github.com/{repo}/pull/2",
+    )
+    append_outcome_record(
+        ledger,
+        repo=repo,
+        pr_number=2,
+        pr_url=f"https://github.com/{repo}/pull/2",
+        outcome="merged",
+        merged_at="2027-04-10T10:00:00Z",
+        merge_commit_sha="recent_sha_2",
+        time_to_merge_s=60.0,
+    )
+
+    class _TrackingGH:
+        def __init__(self) -> None:
+            self.pr_calls: list[int] = []
+            self.commit_since: list[str | None] = []
+
+        def get_pull_request(self, pr_number: int) -> PullRequestStatus:
+            self.pr_calls.append(pr_number)
+            raise AssertionError(f"Should not re-query already-merged PR #{pr_number}")
+
+        def list_branch_commits(
+            self, branch: str, *, since: str | None = None
+        ) -> list[dict[str, str]]:
+            self.commit_since.append(since)
+            return [
+                {
+                    "sha": "rev_2",
+                    "message": "Revert PR (#2)\n\nThis reverts commit recent_sha_2.",
+                }
+            ]
+
+    gh = _TrackingGH()
+    summary = reconcile_ledger(
+        ledger,
+        repo=repo,
+        default_branch="main",
+        github_client=gh,
+        revert_window_days=30,
+        now_utc=now,
+    )
+
+    # Zero GET /pulls/{n} calls for already-merged PRs; commit scan starts at recent PR
+    assert gh.pr_calls == []
+    assert gh.commit_since == ["2027-04-10T10:00:00Z"]
+    assert summary.total_runs == 2
+    assert summary.excluded_dry_runs == 1
+    assert summary.merged_count == 1
+    assert summary.reverted_count == 1
+    assert summary.total_cost_usd == pytest.approx(0.60)
+    assert summary.cost_per_merged_pr_usd == pytest.approx(0.60)
+    assert "Dry runs excluded:       1" in format_economics_table(summary)
+
+    # Re-running with revert_window_days=0 skips commit scan entirely
+    gh2 = _TrackingGH()
+    summary_with_dry = reconcile_ledger(
+        ledger,
+        repo=repo,
+        default_branch="main",
+        github_client=gh2,
+        revert_window_days=0,
+        include_dry_runs=True,
+        now_utc=now,
+    )
+    assert gh2.pr_calls == []
+    assert gh2.commit_since == []
+    assert summary_with_dry.total_runs == 3
+    assert summary_with_dry.excluded_dry_runs == 0
+    assert summary_with_dry.total_cost_usd == pytest.approx(3.60)

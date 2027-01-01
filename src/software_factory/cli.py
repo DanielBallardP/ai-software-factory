@@ -28,6 +28,7 @@ from software_factory.graph import (
 )
 from software_factory.llm import build_chat_model
 from software_factory.observability import (
+    DEFAULT_REVERT_WINDOW_DAYS,
     append_run_audit_log,
     format_economics_table,
     reconcile_ledger,
@@ -176,6 +177,20 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional path to provenance JSONL ledger (defaults to workspace ledger).",
+    )
+    reconcile_parser.add_argument(
+        "--revert-window-days",
+        type=int,
+        default=DEFAULT_REVERT_WINDOW_DAYS,
+        help=(
+            "Only scan merged PRs within the last N days for reverts "
+            f"(default: {DEFAULT_REVERT_WINDOW_DAYS}; 0 disables revert re-checks)."
+        ),
+    )
+    reconcile_parser.add_argument(
+        "--include-dry-runs",
+        action="store_true",
+        help="Include --dry-run ledger rows in economics totals (excluded by default).",
     )
     return parser
 
@@ -502,6 +517,7 @@ def _finalize_cli_outcome(
                 hitl_approved_by=final_state.get("hitl_approved_by"),
                 pr_number=pr.number if pr is not None else None,
                 pr_url=pr.url if pr is not None else None,
+                dry_run=dry_run,
             )
         except OSError as exc:
             output_fn(f"Warning: Failed to write audit log: {exc}")
@@ -949,6 +965,8 @@ def _reconcile_command(
                 repo=policy.repo,
                 default_branch=policy.default_branch,
                 github_client=github_client,
+                revert_window_days=args.revert_window_days,
+                include_dry_runs=args.include_dry_runs,
             )
     except (OSError, ValueError, GitHubClientError) as exc:
         output_fn(f"Reconcile failed: {exc}")

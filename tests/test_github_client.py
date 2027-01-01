@@ -747,3 +747,36 @@ def test_list_branch_commits_parses_sha_and_message() -> None:
         {"sha": "aaa111", "message": "Revert PR (#12)"},
         {"sha": "bbb222", "message": "feat: add endpoint"},
     ]
+
+
+def test_list_branch_commits_paginates_until_short_page() -> None:
+    pages_requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        page = request.url.params["page"]
+        pages_requested.append(page)
+        if page == "1":
+            return httpx.Response(
+                200,
+                json=[
+                    {"sha": "s1", "commit": {"message": "c1"}},
+                    {"sha": "s2", "commit": {"message": "c2"}},
+                ],
+            )
+        if page == "2":
+            return httpx.Response(
+                200,
+                json=[{"sha": "s3", "commit": {"message": "c3"}}],
+            )
+        raise AssertionError(f"Unexpected page {page}")
+
+    with RestGitHubClient(
+        owner="DanielBallardP",
+        repo="project-assistant",
+        token="tok",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        commits = client.list_branch_commits("main", per_page=2, max_pages=5)
+
+    assert pages_requested == ["1", "2"]
+    assert [c["sha"] for c in commits] == ["s1", "s2", "s3"]
