@@ -554,6 +554,41 @@ class RestGitHubClient:
             raise GitHubClientError("Empty login returned from GitHub /user API")
         return login
 
+    def list_branch_commits(
+        self,
+        branch: str,
+        *,
+        since: str | None = None,
+        per_page: int = 100,
+    ) -> list[dict[str, str]]:
+        """List recent commit SHAs and messages on a branch for revert detection."""
+        cleaned_branch = branch.strip()
+        if not cleaned_branch:
+            raise ValueError("branch must be non-empty")
+        params: dict[str, Any] = {
+            "sha": cleaned_branch,
+            "per_page": max(1, min(per_page, 100)),
+        }
+        if since and since.strip():
+            params["since"] = since.strip()
+
+        items = self._request("GET", self._repo_path("commits"), params=params)
+        if not isinstance(items, list):
+            raise GitHubClientError("Unexpected commits payload from GitHub API")
+
+        commits: list[dict[str, str]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            sha = item.get("sha")
+            commit_obj = item.get("commit")
+            message = (
+                commit_obj.get("message") if isinstance(commit_obj, dict) else None
+            )
+            if isinstance(sha, str) and isinstance(message, str):
+                commits.append({"sha": sha.strip(), "message": message})
+        return commits
+
     def request_reviewers(self, pr_number: int, reviewers: Sequence[str]) -> None:
         """Request GitHub PR review from one or more user logins."""
         if pr_number < 1:

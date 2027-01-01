@@ -8,12 +8,22 @@ OpenTelemetry later.
 import json
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from software_factory.state import RunCostReport, StageUsage
+from software_factory.state import (
+    GateReport,
+    PullRequestStatus,
+    RiskDecision,
+    RunCostReport,
+    StageUsage,
+    SynthesizedReview,
+)
+
+OutcomeStatus = Literal["open", "merged", "closed_unmerged", "reverted"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,23 +311,447 @@ def append_run_audit_log(
     status: str,
     rework_iterations: int,
     cost_report: RunCostReport | None,
-) -> None:
-    """Append one structured JSONL telemetry record for an issue run."""
+    thread_id: str | None = None,
+    issue_author: str | None = None,
+    trigger_actor: str | None = None,
+    trigger_label: str | None = None,
+    policy_hash: str | None = None,
+    base_sha: str | None = None,
+    head_sha: str | None = None,
+    spec_hash: str | None = None,
+    spec_approved_by: str | None = None,
+    spec_auto_approved: bool | None = None,
+    gate_report: GateReport | None = None,
+    synthesized_review: SynthesizedReview | None = None,
+    reviewers_run: Sequence[str] = (),
+    risk_decision: RiskDecision | None = None,
+    hitl_approved_by: str | None = None,
+    pr_number: int | None = None,
+    pr_url: str | None = None,
+) -> dict[str, Any]:
+    """Append one structured JSONL provenance & telemetry record for an issue run."""
     if issue_number < 1:
         raise ValueError("issue_number must be at least 1")
     report = cost_report if cost_report is not None else RunCostReport()
-    record = {
+    gate_checks = (
+        [
+            {
+                "command": check.command,
+                "exit_code": check.exit_code,
+                "timed_out": check.timed_out,
+                "passed": check.passed,
+                "duration_s": check.duration_s,
+            }
+            for check in gate_report.checks
+        ]
+        if gate_report is not None
+        else []
+    )
+    record: dict[str, Any] = {
+        "record_type": "run",
         "timestamp_utc": datetime.now(UTC).isoformat(),
+        "thread_id": thread_id,
         "repo": repo,
         "issue_number": issue_number,
+        "issue_author": issue_author,
+        "trigger_actor": trigger_actor,
+        "trigger_label": trigger_label,
+        "policy_hash": policy_hash,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "spec_hash": spec_hash,
+        "spec_approved_by": spec_approved_by,
+        "spec_auto_approved": spec_auto_approved,
+        "gate_passed": gate_report.passed if gate_report is not None else None,
+        "gate_checks": gate_checks,
+        "review_blocking_count": (
+            len(synthesized_review.blocking_findings)
+            if synthesized_review is not None
+            else None
+        ),
+        "review_non_blocking_count": (
+            len(synthesized_review.non_blocking_findings)
+            if synthesized_review is not None
+            else None
+        ),
+        "reviewers_run": list(reviewers_run),
+        "risk_tier": risk_decision.tier if risk_decision is not None else None,
+        "risk_decided_by": (
+            risk_decision.decided_by if risk_decision is not None else None
+        ),
+        "risk_reasons": (
+            list(risk_decision.reasons) if risk_decision is not None else []
+        ),
+        "auto_merge_eligible": (
+            risk_decision.auto_merge_eligible if risk_decision is not None else None
+        ),
+        "hitl_approved_by": hitl_approved_by,
+        "pr_number": pr_number,
+        "pr_url": pr_url,
         "status": status,
         "rework_iterations": rework_iterations,
+        "cost_usd": report.total_cost_usd,
+        "total_cost_usd": report.total_cost_usd,
         "total_input_tokens": report.total_input_tokens,
         "total_output_tokens": report.total_output_tokens,
         "total_latency_s": report.total_latency_s,
-        "total_cost_usd": report.total_cost_usd,
         "stages": [entry.model_dump() for entry in report.entries],
     }
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a", encoding="utf-8", newline="\n") as handle:
         handle.write(json.dumps(record) + "\n")
+    return record
+
+
+def append_outcome_record(
+    log_path: Path,
+    *,
+    repo: str,
+    pr_number: int,
+    pr_url: str,
+    outcome: OutcomeStatus,
+    thread_id: str | None = None,
+    issue_number: int | None = None,
+    merged_at: str | None = None,
+    merge_commit_sha: str | None = None,
+    time_to_merge_s: float | None = None,
+) -> dict[str, Any]:
+    """Append an observed GitHub PR outcome record to the append-only ledger."""
+    if pr_number < 1:
+        raise ValueError("pr_number must be at least 1")
+    record: dict[str, Any] = {
+        "record_type": "outcome",
+        "timestamp_utc": datetime.now(UTC).isoformat(),
+        "thread_id": thread_id,
+        "repo": repo,
+        "issue_number": issue_number,
+        "pr_number": pr_number,
+        "pr_url": pr_url,
+        "outcome": outcome,
+        "merged_at": merged_at,
+        "merge_commit_sha": merge_commit_sha,
+        "time_to_merge_s": (
+            round(max(0.0, time_to_merge_s), 3) if time_to_merge_s is not None else None
+        ),
+    }
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(record) + "\n")
+    return record
+
+
+def load_ledger_records(log_path: Path) -> list[dict[str, Any]]:
+    """Load all JSONL records from the provenance ledger (empty list if absent)."""
+    if not log_path.exists():
+        return []
+    records: list[dict[str, Any]] = []
+    for raw_line in log_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parsed = json.loads(line)
+        if isinstance(parsed, dict):
+            if "record_type" not in parsed:
+                parsed["record_type"] = "run"
+            records.append(parsed)
+    return records
+
+
+def _parse_iso_timestamp(value: str | None) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def detect_pr_outcome(
+    pr_status: PullRequestStatus,
+    *,
+    branch_commits: Sequence[Mapping[str, str]] = (),
+) -> OutcomeStatus:
+    """Classify live GitHub PR status into open/merged/closed_unmerged/reverted."""
+    if pr_status.merged or pr_status.merged_at:
+        merge_sha = (pr_status.merge_commit_sha or "").strip().lower()
+        pr_marker = f"(#{pr_status.number})"
+        for commit in branch_commits:
+            msg = str(commit.get("message", ""))
+            msg_lower = msg.lower()
+            if merge_sha and f"this reverts commit {merge_sha}" in msg_lower:
+                return "reverted"
+            first_line = msg.splitlines()[0].strip() if msg else ""
+            if first_line.lower().startswith("revert ") and pr_marker in first_line:
+                return "reverted"
+        return "merged"
+    if pr_status.state.lower() == "closed":
+        return "closed_unmerged"
+    return "open"
+
+
+@dataclass(frozen=True, slots=True)
+class OutcomeEconomics:
+    """Aggregated delivery economics computed across the append-only ledger."""
+
+    repo: str | None
+    total_runs: int
+    prs_opened: int
+    merged_count: int
+    closed_unmerged_count: int
+    reverted_count: int
+    open_count: int
+    total_cost_usd: float
+    mean_rework_iterations: float
+    merge_rate_of_resolved: float | None
+    merge_rate_of_runs: float | None
+    cost_per_merged_pr_usd: float | None
+    mean_time_to_merge_s: float | None
+    reconciled_new_outcomes: int = 0
+
+
+def compute_outcome_economics(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    repo: str | None = None,
+    reconciled_new_outcomes: int = 0,
+) -> OutcomeEconomics:
+    """Compute true merge rate, mean rework, and USD cost per merged PR."""
+    run_rows = [
+        row
+        for row in records
+        if row.get("record_type", "run") == "run"
+        and (repo is None or row.get("repo") == repo)
+    ]
+    outcome_rows = [
+        row
+        for row in records
+        if row.get("record_type") == "outcome"
+        and (repo is None or row.get("repo") == repo)
+    ]
+
+    total_runs = len(run_rows)
+    total_cost = round(
+        sum(
+            float(row.get("cost_usd", row.get("total_cost_usd", 0.0)) or 0.0)
+            for row in run_rows
+        ),
+        6,
+    )
+    mean_rework = (
+        round(
+            sum(int(row.get("rework_iterations", 0) or 0) for row in run_rows)
+            / total_runs,
+            2,
+        )
+        if total_runs
+        else 0.0
+    )
+
+    pr_keys: set[tuple[str, int]] = set()
+    for row in run_rows:
+        pr_num = row.get("pr_number")
+        row_repo = str(row.get("repo") or "")
+        if isinstance(pr_num, int) and pr_num >= 1 and row_repo:
+            pr_keys.add((row_repo, pr_num))
+
+    latest_outcome: dict[tuple[str, int], Mapping[str, Any]] = {}
+    for row in outcome_rows:
+        pr_num = row.get("pr_number")
+        row_repo = str(row.get("repo") or "")
+        if isinstance(pr_num, int) and pr_num >= 1 and row_repo:
+            latest_outcome[(row_repo, pr_num)] = row
+            pr_keys.add((row_repo, pr_num))
+
+    merged_count = 0
+    closed_unmerged_count = 0
+    reverted_count = 0
+    open_count = 0
+    merge_durations: list[float] = []
+
+    for key in sorted(pr_keys):
+        latest = latest_outcome.get(key)
+        status = str(latest.get("outcome", "open")) if latest is not None else "open"
+        if status == "merged":
+            merged_count += 1
+            ttm = latest.get("time_to_merge_s") if latest is not None else None
+            if isinstance(ttm, (int, float)) and not isinstance(ttm, bool):
+                merge_durations.append(float(ttm))
+        elif status == "closed_unmerged":
+            closed_unmerged_count += 1
+        elif status == "reverted":
+            reverted_count += 1
+        else:
+            open_count += 1
+
+    resolved = merged_count + closed_unmerged_count + reverted_count
+    merge_rate_resolved = round(merged_count / resolved, 4) if resolved > 0 else None
+    merge_rate_runs = round(merged_count / total_runs, 4) if total_runs > 0 else None
+    cost_per_merged = round(total_cost / merged_count, 6) if merged_count > 0 else None
+    mean_ttm = (
+        round(sum(merge_durations) / len(merge_durations), 1)
+        if merge_durations
+        else None
+    )
+
+    return OutcomeEconomics(
+        repo=repo,
+        total_runs=total_runs,
+        prs_opened=len(pr_keys),
+        merged_count=merged_count,
+        closed_unmerged_count=closed_unmerged_count,
+        reverted_count=reverted_count,
+        open_count=open_count,
+        total_cost_usd=total_cost,
+        mean_rework_iterations=mean_rework,
+        merge_rate_of_resolved=merge_rate_resolved,
+        merge_rate_of_runs=merge_rate_runs,
+        cost_per_merged_pr_usd=cost_per_merged,
+        mean_time_to_merge_s=mean_ttm,
+        reconciled_new_outcomes=reconciled_new_outcomes,
+    )
+
+
+def reconcile_ledger(
+    log_path: Path,
+    *,
+    repo: str,
+    default_branch: str,
+    github_client: Any,
+) -> OutcomeEconomics:
+    """Query GitHub for PR outcomes, append changed states, and compute economics."""
+    records = load_ledger_records(log_path)
+
+    pr_meta: dict[int, dict[str, Any]] = {}
+    for row in records:
+        if row.get("record_type", "run") != "run" or row.get("repo") != repo:
+            continue
+        pr_num = row.get("pr_number")
+        if not isinstance(pr_num, int) or pr_num < 1:
+            continue
+        existing = pr_meta.get(pr_num)
+        if existing is None:
+            pr_meta[pr_num] = {
+                "first_timestamp": row.get("timestamp_utc"),
+                "thread_id": row.get("thread_id"),
+                "issue_number": row.get("issue_number"),
+                "pr_url": row.get("pr_url") or "",
+            }
+        else:
+            existing["thread_id"] = row.get("thread_id") or existing["thread_id"]
+            existing["pr_url"] = row.get("pr_url") or existing["pr_url"]
+
+    latest_outcomes: dict[int, str] = {}
+    for row in records:
+        if row.get("record_type") != "outcome" or row.get("repo") != repo:
+            continue
+        pr_num = row.get("pr_number")
+        outcome = row.get("outcome")
+        if isinstance(pr_num, int) and isinstance(outcome, str):
+            latest_outcomes[pr_num] = outcome
+
+    live_statuses: dict[int, PullRequestStatus] = {}
+    earliest_merged_at: str | None = None
+    for pr_num in sorted(pr_meta):
+        if latest_outcomes.get(pr_num) in {"closed_unmerged", "reverted"}:
+            continue
+        pr_status: PullRequestStatus = github_client.get_pull_request(pr_num)
+        live_statuses[pr_num] = pr_status
+        if pr_status.merged_at and (
+            earliest_merged_at is None or pr_status.merged_at < earliest_merged_at
+        ):
+            earliest_merged_at = pr_status.merged_at
+
+    branch_commits: list[dict[str, str]] = []
+    if earliest_merged_at is not None:
+        list_commits = getattr(github_client, "list_branch_commits", None)
+        if callable(list_commits):
+            with suppress(Exception):
+                branch_commits = list_commits(default_branch, since=earliest_merged_at)
+
+    new_outcomes = 0
+    for pr_num, pr_status in live_statuses.items():
+        observed = detect_pr_outcome(pr_status, branch_commits=branch_commits)
+        if latest_outcomes.get(pr_num) == observed:
+            continue
+
+        meta = pr_meta[pr_num]
+        ttm_s: float | None = None
+        if observed in {"merged", "reverted"}:
+            started_dt = _parse_iso_timestamp(meta.get("first_timestamp"))
+            merged_dt = _parse_iso_timestamp(pr_status.merged_at)
+            if started_dt is not None and merged_dt is not None:
+                ttm_s = max(0.0, (merged_dt - started_dt).total_seconds())
+
+        appended = append_outcome_record(
+            log_path,
+            repo=repo,
+            pr_number=pr_num,
+            pr_url=pr_status.url or meta.get("pr_url") or "",
+            outcome=observed,
+            thread_id=meta.get("thread_id"),
+            issue_number=meta.get("issue_number"),
+            merged_at=pr_status.merged_at,
+            merge_commit_sha=pr_status.merge_commit_sha,
+            time_to_merge_s=ttm_s,
+        )
+        records.append(appended)
+        new_outcomes += 1
+
+    return compute_outcome_economics(
+        records,
+        repo=repo,
+        reconciled_new_outcomes=new_outcomes,
+    )
+
+
+def format_economics_table(summary: OutcomeEconomics) -> str:
+    """Render an outcome-economics summary table for `factory reconcile`."""
+    header = (
+        f"Outcome Economics ({summary.repo})"
+        if summary.repo
+        else "Outcome Economics (All Repositories)"
+    )
+    resolved_rate = (
+        f"{summary.merge_rate_of_resolved * 100:.1f}%"
+        if summary.merge_rate_of_resolved is not None
+        else "N/A"
+    )
+    run_rate = (
+        f"{summary.merge_rate_of_runs * 100:.1f}%"
+        if summary.merge_rate_of_runs is not None
+        else "N/A"
+    )
+    cost_per_merged = (
+        f"${summary.cost_per_merged_pr_usd:.4f}"
+        if summary.cost_per_merged_pr_usd is not None
+        else "N/A"
+    )
+    mean_ttm = (
+        f"{summary.mean_time_to_merge_s:.1f}s"
+        if summary.mean_time_to_merge_s is not None
+        else "N/A"
+    )
+    lines = [
+        header,
+        "-" * len(header),
+        f"Total runs:              {summary.total_runs}",
+        f"PRs tracked:             {summary.prs_opened}",
+        f"  Merged:                {summary.merged_count}",
+        f"  Closed (unmerged):     {summary.closed_unmerged_count}",
+        f"  Reverted:              {summary.reverted_count}",
+        f"  Still open:            {summary.open_count}",
+        f"Merge rate (resolved):   {resolved_rate}",
+        f"Merge rate (all runs):   {run_rate}",
+        f"Mean rework iterations:  {summary.mean_rework_iterations:.2f}",
+        f"Mean time-to-merge:      {mean_ttm}",
+        f"Total spend (all runs):  ${summary.total_cost_usd:.4f}",
+        f"Cost per merged PR:      {cost_per_merged}",
+        f"New outcomes appended:   {summary.reconciled_new_outcomes}",
+    ]
+    return "\n".join(lines)

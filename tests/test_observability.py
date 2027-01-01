@@ -11,15 +11,27 @@ from software_factory.observability import (
     append_run_audit_log,
     append_stage_usage,
     build_stage_usage,
+    detect_pr_outcome,
     estimate_cost_usd,
     extract_token_usage,
     format_cost_markdown,
+    format_economics_table,
     is_cost_budget_exceeded,
+    load_ledger_records,
     lookup_model_pricing,
     merge_cost_reports,
+    reconcile_ledger,
     sum_token_usage,
 )
-from software_factory.state import RunCostReport
+from software_factory.state import (
+    CommandResult,
+    GateReport,
+    PullRequestStatus,
+    ReviewFinding,
+    RiskDecision,
+    RunCostReport,
+    SynthesizedReview,
+)
 
 # --- 1. Model pricing lookup & cost estimation ---
 
@@ -261,3 +273,207 @@ def test_append_run_audit_log_writes_jsonl_records(tmp_path: Path) -> None:
             rework_iterations=0,
             cost_report=None,
         )
+
+
+def test_provenance_ledger_and_reconcile_append_only_outcome_economics(
+    tmp_path: Path,
+) -> None:
+    ledger = tmp_path / "factory_runs.jsonl"
+    repo = "DanielBallardP/project-assistant"
+
+    def _cost(usd_in_tokens: int) -> RunCostReport:
+        # gemini-3.5-flash input is $0.30 / 1M tokens -> 1M tokens = $0.30
+        return RunCostReport(
+            entries=[
+                build_stage_usage(
+                    stage="builder",
+                    model="gemini-3.5-flash",
+                    input_tokens=usd_in_tokens,
+                    output_tokens=0,
+                    latency_s=1.0,
+                )
+            ]
+        )
+
+    gate = GateReport(
+        checks=[CommandResult(command="uv run pytest -v", exit_code=0, duration_s=1.2)]
+    )
+    review = SynthesizedReview(
+        summary="Clean",
+        blocking_findings=[],
+        non_blocking_findings=[
+            ReviewFinding(
+                reviewer="code_quality",
+                severity="non_blocking",
+                title="Minor naming",
+                explanation="Could rename variable.",
+                suggested_fix="Rename x to count.",
+            )
+        ],
+    )
+    risk = RiskDecision(
+        tier="low",
+        decided_by="approver_agent",
+        reasons=["Small isolated change."],
+        auto_merge_eligible=True,
+    )
+
+    # Run 1: PR #10 -> will be merged ($0.30)
+    rec1 = append_run_audit_log(
+        ledger,
+        repo=repo,
+        issue_number=1,
+        status="pr_opened",
+        rework_iterations=0,
+        cost_report=_cost(1_000_000),
+        thread_id="issue-1-aaa",
+        issue_author="external-user",
+        trigger_actor="DanielBallardP",
+        trigger_label="ai-factory",
+        policy_hash="pol123",
+        base_sha="base111",
+        head_sha="head222",
+        spec_hash="spec333",
+        spec_approved_by="DanielBallardP",
+        spec_auto_approved=False,
+        gate_report=gate,
+        synthesized_review=review,
+        reviewers_run=["security", "code_quality"],
+        risk_decision=risk,
+        hitl_approved_by=None,
+        pr_number=10,
+        pr_url=f"https://github.com/{repo}/pull/10",
+    )
+    assert rec1["record_type"] == "run"
+    assert rec1["policy_hash"] == "pol123"
+    assert rec1["head_sha"] == "head222"
+    assert rec1["gate_passed"] is True
+    assert rec1["review_non_blocking_count"] == 1
+    assert rec1["cost_usd"] == pytest.approx(0.30)
+
+    # Run 2: PR #11 -> closed unmerged ($0.30)
+    append_run_audit_log(
+        ledger,
+        repo=repo,
+        issue_number=2,
+        status="pr_opened",
+        rework_iterations=2,
+        cost_report=_cost(1_000_000),
+        thread_id="issue-2-bbb",
+        pr_number=11,
+        pr_url=f"https://github.com/{repo}/pull/11",
+    )
+    # Run 3: PR #12 -> merged then reverted ($0.30)
+    append_run_audit_log(
+        ledger,
+        repo=repo,
+        issue_number=3,
+        status="pr_opened",
+        rework_iterations=1,
+        cost_report=_cost(1_000_000),
+        thread_id="issue-3-ccc",
+        pr_number=12,
+        pr_url=f"https://github.com/{repo}/pull/12",
+    )
+    # Run 4: escalated with no PR ($0.30) — still counts in total spend!
+    append_run_audit_log(
+        ledger,
+        repo=repo,
+        issue_number=4,
+        status="escalated",
+        rework_iterations=1,
+        cost_report=_cost(1_000_000),
+        thread_id="issue-4-ddd",
+    )
+
+    original_lines = ledger.read_text(encoding="utf-8").splitlines()
+    assert len(original_lines) == 4
+
+    class _FakeReconcileGH:
+        def get_pull_request(self, pr_number: int) -> PullRequestStatus:
+            if pr_number == 10:
+                return PullRequestStatus(
+                    number=10,
+                    url=f"https://github.com/{repo}/pull/10",
+                    state="closed",
+                    merged=True,
+                    merged_at="2027-01-01T15:00:00Z",
+                    merge_commit_sha="merge_sha_10",
+                )
+            if pr_number == 11:
+                return PullRequestStatus(
+                    number=11,
+                    url=f"https://github.com/{repo}/pull/11",
+                    state="closed",
+                    merged=False,
+                )
+            if pr_number == 12:
+                return PullRequestStatus(
+                    number=12,
+                    url=f"https://github.com/{repo}/pull/12",
+                    state="closed",
+                    merged=True,
+                    merged_at="2027-01-01T15:10:00Z",
+                    merge_commit_sha="merge_sha_12",
+                )
+            raise AssertionError(f"Unexpected PR {pr_number}")
+
+        def list_branch_commits(
+            self, branch: str, *, since: str | None = None
+        ) -> list[dict[str, str]]:
+            assert branch == "main"
+            return [
+                {
+                    "sha": "revert_sha",
+                    "message": (
+                        "Revert feature (#12)\n\nThis reverts commit merge_sha_12."
+                    ),
+                }
+            ]
+
+    summary = reconcile_ledger(
+        ledger,
+        repo=repo,
+        default_branch="main",
+        github_client=_FakeReconcileGH(),
+    )
+
+    # Prior ledger lines were NEVER mutated (strictly append-only)
+    updated_lines = ledger.read_text(encoding="utf-8").splitlines()
+    assert updated_lines[:4] == original_lines
+    assert len(updated_lines) == 7
+
+    assert summary.total_runs == 4
+    assert summary.prs_opened == 3
+    assert summary.merged_count == 1
+    assert summary.closed_unmerged_count == 1
+    assert summary.reverted_count == 1
+    assert summary.open_count == 0
+    assert summary.total_cost_usd == pytest.approx(1.20)
+    # True cost per merged PR includes all 4 runs ($1.20 / 1 merged PR = $1.20)
+    assert summary.cost_per_merged_pr_usd == pytest.approx(1.20)
+    assert summary.mean_rework_iterations == pytest.approx(1.0)
+    assert summary.reconciled_new_outcomes == 3
+
+    table = format_economics_table(summary)
+    assert "Cost per merged PR:" in table
+    assert "$1.2000" in table
+
+    # Running reconcile a second time is idempotent (0 new rows appended)
+    summary2 = reconcile_ledger(
+        ledger,
+        repo=repo,
+        default_branch="main",
+        github_client=_FakeReconcileGH(),
+    )
+    assert summary2.reconciled_new_outcomes == 0
+    assert len(load_ledger_records(ledger)) == 7
+
+    assert (
+        detect_pr_outcome(
+            PullRequestStatus(
+                number=99, url="https://github.com/o/r/pull/99", state="open"
+            )
+        )
+        == "open"
+    )

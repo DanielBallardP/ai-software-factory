@@ -783,3 +783,80 @@ def test_cli_doctor_warns_on_unmatched_policy_globs_when_base_clone_exists(
     assert any("[WARN]" in line and "guardrails.py" in line for line in out)
     assert any("[WARN]" in line and "nonexistent_static/**" in line for line in out)
     assert not any("auth.py" in line and "[WARN]" in line for line in out)
+
+
+def test_cli_reconcile_prints_outcome_economics_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "policy.yaml"
+    cfg.write_text("placeholder", encoding="utf-8")
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    ledger = ws_dir / "factory_runs.jsonl"
+    ledger.write_text(
+        json.dumps(
+            {
+                "record_type": "run",
+                "timestamp_utc": "2027-01-01T10:00:00+00:00",
+                "thread_id": "issue-42-abc",
+                "repo": "DanielBallardP/project-assistant",
+                "issue_number": 42,
+                "status": "pr_opened",
+                "rework_iterations": 1,
+                "pr_number": 99,
+                "pr_url": "https://github.com/DanielBallardP/project-assistant/pull/99",
+                "cost_usd": 0.25,
+                "total_cost_usd": 0.25,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(cli_module, "load_repo_policy", lambda _: _sample_policy())
+    monkeypatch.setattr(
+        cli_module,
+        "RuntimeSettings",
+        lambda: RuntimeSettings(
+            github_token="ghp_ok",
+            workspace_dir=ws_dir,
+            _env_file=None,
+        ),
+    )
+
+    from software_factory.state import PullRequestStatus
+
+    class _DummyReconcileGH:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_DummyReconcileGH":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def get_pull_request(self, pr_number: int) -> PullRequestStatus:
+            return PullRequestStatus(
+                number=pr_number,
+                url=f"https://github.com/DanielBallardP/project-assistant/pull/{pr_number}",
+                state="closed",
+                merged=True,
+                merged_at="2027-01-01T10:30:00Z",
+                merge_commit_sha="abc123",
+            )
+
+        def list_branch_commits(
+            self, branch: str, *, since: str | None = None
+        ) -> list[dict[str, str]]:
+            return []
+
+    monkeypatch.setattr(cli_module, "RestGitHubClient", _DummyReconcileGH)
+
+    out: list[str] = []
+    assert main(["reconcile", "--config", str(cfg)], output_fn=out.append) == 0
+    rendered = "\n".join(out)
+    assert "Outcome Economics (DanielBallardP/project-assistant)" in rendered
+    assert "Cost per merged PR:" in rendered
+    assert "$0.2500" in rendered
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 2
