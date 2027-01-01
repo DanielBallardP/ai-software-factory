@@ -471,6 +471,17 @@ def build_factory_graph(
         issue = state["issue"]
         spec = state["spec"]
         prev_base_sha = state.get("base_sha", "")
+        recorded_policy_hash = state.get("policy_hash", "")
+        current_policy_hash = compute_policy_hash(deps.policy)
+        if recorded_policy_hash and current_policy_hash != recorded_policy_hash:
+            return {
+                "status": "escalated",
+                "error": (
+                    "Policy drift detected while paused at Stage 2 spec approval "
+                    f"(recorded {recorded_policy_hash[:12]}, current "
+                    f"{current_policy_hash[:12]}). Re-run against the updated policy."
+                ),
+            }
         configurable = (
             config.get("configurable", {}) if isinstance(config, dict) else {}
         )
@@ -1056,6 +1067,20 @@ def build_factory_graph(
         reason = _extract_decision_reason(decision)
 
         if _is_approved(decision):
+            current_policy_hash = compute_policy_hash(deps.policy)
+            if policy_hash and current_policy_hash != policy_hash:
+                return {
+                    "hitl_approved": False,
+                    "hitl_approved_by": actor,
+                    "hitl_reason": reason,
+                    "status": "escalated",
+                    "error": (
+                        "Policy drift detected before approving PR "
+                        f"(recorded {policy_hash[:12]}, current "
+                        f"{current_policy_hash[:12]}). Approval refused fail-closed."
+                    ),
+                }
+
             updated_pr = pr
             if not deps.dry_run and pr is not None:
                 try:

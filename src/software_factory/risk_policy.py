@@ -38,6 +38,8 @@ _TEST_FILE_PATTERNS: tuple[str, ...] = (
 DEPENDENCY_MANIFEST_PATTERNS: tuple[str, ...] = (
     "pyproject.toml",
     "uv.lock",
+    "uv.toml",
+    ".uv.toml",
     "poetry.lock",
     "Pipfile",
     "Pipfile.lock",
@@ -54,6 +56,8 @@ DEPENDENCY_MANIFEST_PATTERNS: tuple[str, ...] = (
     "go.sum",
     "**/pyproject.toml",
     "**/uv.lock",
+    "**/uv.toml",
+    "**/.uv.toml",
     "**/requirements*.txt",
     "**/package.json",
 )

@@ -1623,3 +1623,128 @@ def test_graph_spec_to_diff_scope_drift_forces_high_risk_without_approver(
         "src/unexpected_helper.py" in paused["__interrupt__"][0].value["risk_markdown"]
     )
     assert "approver" not in review_model.invoked_roles
+
+
+def test_graph_policy_hash_drift_fails_closed_on_stage2_and_stage5_resume(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    """Changing repo policy while paused must fail closed on approve (not reject)."""
+    db_path = tmp_path / "policy-drift.sqlite3"
+    original_policy = _make_policy(require_spec_approval=True)
+    tightened_policy = original_policy.model_copy(
+        update={
+            "risk_policy": original_policy.risk_policy.model_copy(
+                update={"max_low_risk_lines": 50}
+            )
+        }
+    )
+
+    # 1. Stage 2 spec approval pause -> resume under changed policy fails closed
+    cfg_s2 = {"configurable": {"thread_id": "policy-drift-s2"}}
+    with open_sqlite_checkpointer(db_path) as cp1:
+        g1 = build_factory_graph(
+            FactoryDependencies(
+                policy=original_policy,
+                github_client=FakeGitHubClient(_make_issue()),
+                worktree_manager=LocalWorktreeManager(git_repo, tmp_path / "wt1"),
+                command_runner=FakeCommandRunner([]),
+                spec_model=FakeSpecModel(_ready_spec()),
+                builder_model=FakeBuilderModel([]),
+                review_model=FakeReviewModel(),
+                dry_run=True,
+            ),
+            checkpointer=cp1,
+        )
+        paused_s2 = g1.invoke({"issue_number": 42}, config=cfg_s2)
+        assert paused_s2["__interrupt__"][0].value["kind"] == "spec_approval"
+
+    with open_sqlite_checkpointer(db_path) as cp2:
+        g2 = build_factory_graph(
+            FactoryDependencies(
+                policy=tightened_policy,
+                github_client=FakeGitHubClient(_make_issue()),
+                worktree_manager=LocalWorktreeManager(git_repo, tmp_path / "wt1"),
+                command_runner=FakeCommandRunner([]),
+                spec_model=FakeSpecModel(_ready_spec()),
+                builder_model=FakeBuilderModel([]),
+                review_model=FakeReviewModel(),
+                dry_run=True,
+            ),
+            checkpointer=cp2,
+        )
+        res_s2 = g2.invoke(Command(resume=True), config=cfg_s2)
+        assert res_s2["status"] == "escalated"
+        assert "Policy drift detected" in res_s2["error"]
+
+    # 2. Stage 5 HITL pause -> approve under changed policy fails closed, reject works
+    auth_edit = _edit_file_responses(
+        "src/project_assistant/auth.py", "AUTH_STRICT = True\n"
+    )
+    hr_policy = _make_policy(require_spec_approval=False)
+    hr_tightened = hr_policy.model_copy(
+        update={
+            "risk_policy": hr_policy.risk_policy.model_copy(
+                update={"max_low_risk_lines": 50}
+            )
+        }
+    )
+
+    for action_approved in (True, False):
+        tid = f"policy-drift-s5-{action_approved}"
+        cfg_s5 = {"configurable": {"thread_id": tid}}
+        gh_run = FakeGitHubClient(_make_issue())
+        with open_sqlite_checkpointer(db_path) as cp_a:
+            ga = build_factory_graph(
+                FactoryDependencies(
+                    policy=hr_policy,
+                    github_client=gh_run,
+                    worktree_manager=LocalWorktreeManager(
+                        git_repo, tmp_path / f"wt-{tid}"
+                    ),
+                    command_runner=FakeCommandRunner(_passing_gate()),
+                    spec_model=FakeSpecModel(_ready_spec()),
+                    builder_model=FakeBuilderModel(auth_edit),
+                    review_model=FakeReviewModel(),
+                ),
+                checkpointer=cp_a,
+            )
+            paused_s5 = ga.invoke({"issue_number": 42}, config=cfg_s5)
+            assert paused_s5["__interrupt__"][0].value["kind"] == "high_risk_approval"
+
+        gh_resume = FakeGitHubClient(
+            _make_issue(),
+            live_head_sha=paused_s5["head_sha"],
+            live_pr_draft=True,
+        )
+        with open_sqlite_checkpointer(db_path) as cp_b:
+            gb = build_factory_graph(
+                FactoryDependencies(
+                    policy=hr_tightened,
+                    github_client=gh_resume,
+                    worktree_manager=LocalWorktreeManager(
+                        git_repo, tmp_path / f"wt-{tid}"
+                    ),
+                    command_runner=FakeCommandRunner([]),
+                    spec_model=FakeSpecModel(_ready_spec()),
+                    builder_model=FakeBuilderModel([]),
+                    review_model=FakeReviewModel(),
+                ),
+                checkpointer=cp_b,
+            )
+            res_s5 = gb.invoke(
+                Command(
+                    resume={
+                        "approved": action_approved,
+                        "actor": "DanielBallardP",
+                    }
+                ),
+                config=cfg_s5,
+            )
+        if action_approved:
+            assert res_s5["status"] == "escalated"
+            assert res_s5["hitl_approved"] is False
+            assert "Policy drift detected" in res_s5["error"]
+            assert gh_resume.ready_for_review_calls == []
+        else:
+            assert res_s5["status"] == "rejected"
+            assert gh_resume.closed_prs == [99]
