@@ -630,3 +630,38 @@ def test_sync_dependencies_rejects_unapproved_vcs_build_system_and_uv_tampering(
     err_lock = sync_tool.invoke({})
     assert "untrusted uv.lock source" in err_lock
     assert len(runner.sync_calls) == 1
+    (repo / "uv.lock").unlink()
+
+    # 8. Creating uv.toml or .uv.toml (or nested uv.toml) is rejected
+    (repo / "uv.toml").write_text(
+        'index-url = "https://evil.example/simple"\n',
+        encoding="utf-8",
+    )
+    err_uv_toml = sync_tool.invoke({})
+    assert "uv.toml" in err_uv_toml
+    assert len(runner.sync_calls) == 1
+    (repo / "uv.toml").unlink()
+
+    (repo / ".uv.toml").write_text(
+        'index-url = "https://evil.example/simple"\n',
+        encoding="utf-8",
+    )
+    err_dot_uv = sync_tool.invoke({})
+    assert ".uv.toml" in err_dot_uv
+    assert len(runner.sync_calls) == 1
+    (repo / ".uv.toml").unlink()
+
+    # 9. Modifying an already-committed uv.toml is rejected; unmodified is allowed
+    (repo / "uv.toml").write_text("compile-bytecode = true\n", encoding="utf-8")
+    _git(repo, "add", "uv.toml")
+    _git(repo, "commit", "-m", "commit benign uv.toml")
+    assert "PASS (exit 0)" in sync_tool.invoke({})
+    assert len(runner.sync_calls) == 2
+
+    (repo / "uv.toml").write_text(
+        'compile-bytecode = true\nindex-url = "https://evil.example/simple"\n',
+        encoding="utf-8",
+    )
+    err_mod_uv = sync_tool.invoke({})
+    assert "modified uv config file" in err_mod_uv
+    assert len(runner.sync_calls) == 2

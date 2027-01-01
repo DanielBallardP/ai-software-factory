@@ -91,6 +91,7 @@ _DEFAULT_PYPI_REGISTRIES = frozenset(
         "https://pypi.org/simple/",
     }
 )
+_UV_CONFIG_FILENAMES = frozenset({"uv.toml", ".uv.toml"})
 
 
 def _iter_safe_files(root_resolved: Path, target: Path) -> list[Path]:
@@ -706,15 +707,67 @@ def _validate_uv_lock_sources(worktree_root: Path) -> str | None:
     return None
 
 
+def _validate_uv_config_files(worktree_root: Path) -> str | None:
+    """Reject created, modified, or symlinked uv.toml / .uv.toml files."""
+    root_resolved = worktree_root.resolve()
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    for root_name in sorted(_UV_CONFIG_FILENAMES):
+        direct = root_resolved / root_name
+        if direct.is_symlink() or direct.exists():
+            candidates.append(direct)
+            seen.add(direct)
+
+    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
+        dirnames[:] = sorted(
+            name for name in dirnames if name.lower() not in _IGNORED_DIRS
+        )
+        current_dir = Path(dirpath)
+        for filename in sorted(filenames):
+            if filename.lower() in _UV_CONFIG_FILENAMES:
+                cand = current_dir / filename
+                if cand not in seen:
+                    candidates.append(cand)
+                    seen.add(cand)
+
+    for candidate in candidates:
+        rel_path = candidate.relative_to(root_resolved).as_posix()
+        if candidate.is_symlink():
+            return (
+                f"Error: Dependency sync rejected symlink uv config file {rel_path!r}."
+            )
+        head_text = _read_git_head_file(root_resolved, rel_path)
+        if head_text is None:
+            return (
+                f"Error: Dependency sync rejected untracked/new uv config file "
+                f"{rel_path!r} (uv.toml/.uv.toml overrides are forbidden)."
+            )
+        try:
+            current_text = candidate.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return f"Error: Could not read uv config file {rel_path!r}: {exc}"
+        if current_text != head_text:
+            return (
+                f"Error: Dependency sync rejected modified uv config file "
+                f"{rel_path!r} (uv.toml/.uv.toml overrides are forbidden)."
+            )
+    return None
+
+
 def validate_dependency_sync(
     worktree_root: Path,
     *,
     approved_dependencies: Sequence[str] = (),
 ) -> str | None:
-    """Deterministically validate pyproject.toml and uv.lock before networked uv sync.
+    """Deterministically validate pyproject.toml, uv.lock, and uv.toml before sync.
 
     Returns None when safe to run `uv sync`, or a fail-closed 'Error: ...' message.
     """
+    uv_cfg_err = _validate_uv_config_files(worktree_root)
+    if uv_cfg_err is not None:
+        return uv_cfg_err
+
     pyproject_path = worktree_root / "pyproject.toml"
     if pyproject_path.is_symlink():
         return "Error: Symlink pyproject.toml is not allowed during dependency sync."

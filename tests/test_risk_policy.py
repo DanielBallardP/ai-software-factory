@@ -140,9 +140,12 @@ def test_evaluate_deterministic_risk_forces_high_on_sensitive_paths(
     assert any(sensitive_path in reason for reason in decision.reasons)
 
 
-def test_evaluate_deterministic_risk_flags_unlisted_dependency_manifest() -> None:
+@pytest.mark.parametrize("dep_path", ["requirements.txt", "uv.toml", ".uv.toml"])
+def test_evaluate_deterministic_risk_flags_unlisted_dependency_manifest(
+    dep_path: str,
+) -> None:
     decision = evaluate_deterministic_risk(
-        diff=_make_diff("requirements.txt", added=1, deleted=0),
+        diff=_make_diff(dep_path, added=1, deleted=0),
         policy=_policy(high_risk_paths=[]),
         rework_iterations=0,
         gate_report=_passing_gate(),
