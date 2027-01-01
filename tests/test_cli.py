@@ -339,6 +339,7 @@ def test_cli_run_dry_run_preserves_worktree_and_prints_path(
     record = json.loads(audit_file.read_text(encoding="utf-8").splitlines()[0])
     assert record["issue_number"] == 42
     assert record["status"] == "pr_opened"
+    assert record["dry_run"] is True
     assert record["total_input_tokens"] == 1000
 
 
