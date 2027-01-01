@@ -139,7 +139,7 @@ def test_cli_handle_interrupts_spec_high_risk_no_wait_and_unknown() -> None:
     )
     assert paused_yes is False
     assert res_yes["status"] == "pr_opened"
-    assert g_yes.resumed == [True]
+    assert g_yes.resumed == [{"approved": True, "auto_approved": False}]
 
     g_eof = _FakeInterruptGraph()
 
@@ -158,7 +158,7 @@ def test_cli_handle_interrupts_spec_high_risk_no_wait_and_unknown() -> None:
     )
     assert paused_eof is False
     assert res_eof["status"] == "rejected"
-    assert g_eof.resumed == [False]
+    assert g_eof.resumed == [{"approved": False, "auto_approved": False}]
 
     g_auto = _FakeInterruptGraph()
     res_auto, paused_auto = _handle_interrupts(
@@ -173,7 +173,9 @@ def test_cli_handle_interrupts_spec_high_risk_no_wait_and_unknown() -> None:
     )
     assert paused_auto is False
     assert res_auto["status"] == "pr_opened"
-    assert g_auto.resumed == [{"approved": True, "auto_approved": True}]
+    assert g_auto.resumed == [
+        {"approved": True, "actor": "auto", "auto_approved": True}
+    ]
 
     # --auto-approve-spec must NOT bypass human sign-off when spec requests deps
     dep_spec_interrupt = {
@@ -204,7 +206,7 @@ def test_cli_handle_interrupts_spec_high_risk_no_wait_and_unknown() -> None:
     )
     assert paused_dep is False
     assert res_dep["status"] == "pr_opened"
-    assert g_dep.resumed == [True]
+    assert g_dep.resumed == [{"approved": True, "auto_approved": False}]
     assert len(dep_prompts) == 1
     assert any("Cannot auto-approve" in ln for ln in dep_out)
 
@@ -228,7 +230,7 @@ def test_cli_handle_interrupts_spec_high_risk_no_wait_and_unknown() -> None:
     )
     assert paused_hr is False
     assert res_hr["status"] == "pr_opened"
-    assert g_hr.resumed == [True]
+    assert g_hr.resumed == [{"approved": True, "auto_approved": False}]
     assert len(hr_prompts) == 1
     assert "HIGH RISK" in hr_prompts[0]
 
@@ -263,7 +265,7 @@ def test_cli_handle_interrupts_spec_high_risk_no_wait_and_unknown() -> None:
     )
     assert paused_unknown is False
     assert res_unknown["status"] == "rejected"
-    assert g_unknown.resumed == [False]
+    assert g_unknown.resumed == [{"approved": False, "auto_approved": False}]
 
 
 def test_cli_run_dry_run_preserves_worktree_and_prints_path(
@@ -567,6 +569,9 @@ def test_cli_resume_handles_missing_db_non_paused_approve_and_reject(
         def __exit__(self, *_: object) -> None:
             pass
 
+        def get_authenticated_user(self) -> str:
+            return "DanielBallardP"
+
     monkeypatch.setattr(cli_module, "RestGitHubClient", _DummyGH)
 
     # 1. Missing SQLite DB -> exit 1
@@ -614,7 +619,12 @@ def test_cli_resume_handles_missing_db_non_paused_approve_and_reject(
             self, cmd: Command[Any], *, config: dict[str, Any]
         ) -> dict[str, Any]:
             self.resumed_values.append(cmd.resume)
-            if cmd.resume is True:
+            is_approved = (
+                cmd.resume.get("approved") is True
+                if isinstance(cmd.resume, dict)
+                else cmd.resume is True
+            )
+            if is_approved:
                 return {
                     "issue_number": 42,
                     "status": "pr_opened",
@@ -643,22 +653,52 @@ def test_cli_resume_handles_missing_db_non_paused_approve_and_reject(
 
     out_ok: list[str] = []
     code_ok = main(
-        ["resume", "--thread", "issue-42", "--approve", "--config", str(cfg)],
+        [
+            "resume",
+            "--thread",
+            "issue-42",
+            "--approve",
+            "--reason",
+            "Reviewed diff",
+            "--config",
+            str(cfg),
+        ],
         output_fn=out_ok.append,
     )
     assert code_ok == 0
-    assert resumable.resumed_values == [True]
+    assert resumable.resumed_values == [
+        {
+            "approved": True,
+            "actor": "DanielBallardP",
+            "reason": "Reviewed diff",
+            "auto_approved": False,
+        }
+    ]
     assert any("PR opened: https://github.com" in ln for ln in out_ok)
     assert not any("[Auto-Merge enabled]" in ln for ln in out_ok)
 
     # 4. Resume --reject -> exit 2
     out_rej: list[str] = []
     code_rej = main(
-        ["resume", "--thread", "issue-42", "--reject", "--config", str(cfg)],
+        [
+            "resume",
+            "--thread",
+            "issue-42",
+            "--reject",
+            "--reason",
+            "Needs rework",
+            "--config",
+            str(cfg),
+        ],
         output_fn=out_rej.append,
     )
     assert code_rej == 2
-    assert resumable.resumed_values == [True, False]
+    assert resumable.resumed_values[1] == {
+        "approved": False,
+        "actor": "DanielBallardP",
+        "reason": "Needs rework",
+        "auto_approved": False,
+    }
     assert any("Rejected: High-risk PR rejected" in ln for ln in out_rej)
 
 

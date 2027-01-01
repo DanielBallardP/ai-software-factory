@@ -486,8 +486,23 @@ class FakeGitHubClient:
     def add_labels(self, issue_number: int, labels: list[str]) -> None:
         pass
 
+    def remove_label(self, issue_number: int, label: str) -> None:
+        pass
+
     def request_reviewers(self, pr_number: int, reviewers: list[str]) -> None:
         pass
+
+    def get_pull_request(self, pr_number: int) -> Any:
+        raise NotImplementedError
+
+    def mark_pr_ready_for_review(self, pr_node_id: str) -> None:
+        pass
+
+    def close_pull_request(self, pr_number: int) -> None:
+        pass
+
+    def get_authenticated_user(self) -> str:
+        return "DanielBallardP"
 
     def enable_auto_merge(
         self, pr_node_id: str, *, merge_method: str = "SQUASH"
@@ -631,3 +646,75 @@ def test_enable_auto_merge_graphql_happy_path_and_errors() -> None:
         pytest.raises(GitHubClientError, match="returned no pullRequest"),
     ):
         client.enable_auto_merge("PR_123")
+
+
+def test_pr_lifecycle_methods_get_ready_close_remove_label_and_user() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.method == "GET" and request.url.path.endswith("/pulls/99"):
+            return httpx.Response(
+                200,
+                json={
+                    "number": 99,
+                    "html_url": "https://github.com/DanielBallardP/project-assistant/pull/99",
+                    "state": "open",
+                    "draft": True,
+                    "head": {"sha": "abc123def456"},
+                    "node_id": "PR_kwDO_99",
+                    "merged": False,
+                    "merged_at": None,
+                    "merge_commit_sha": None,
+                },
+            )
+        if request.method == "POST" and request.url.path == "/graphql":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "markPullRequestReadyForReview": {
+                            "pullRequest": {"number": 99, "isDraft": False}
+                        }
+                    }
+                },
+            )
+        if request.method == "PATCH" and request.url.path.endswith("/pulls/99"):
+            assert json.loads(request.content) == {"state": "closed"}
+            return httpx.Response(200, json={"number": 99, "state": "closed"})
+        if request.method == "DELETE" and request.url.path.endswith(
+            "/issues/99/labels/needs-human-approval"
+        ):
+            return httpx.Response(204)
+        if request.method == "GET" and request.url.path == "/user":
+            return httpx.Response(200, json={"login": "DanielBallardP"})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    with RestGitHubClient(
+        owner="DanielBallardP",
+        repo="project-assistant",
+        token="tok",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        pr = client.get_pull_request(99)
+        assert pr.number == 99
+        assert pr.state == "open"
+        assert pr.draft is True
+        assert pr.head_sha == "abc123def456"
+        assert pr.node_id == "PR_kwDO_99"
+
+        client.mark_pr_ready_for_review("PR_kwDO_99")
+        client.close_pull_request(99)
+        client.remove_label(99, "needs-human-approval")
+        assert client.get_authenticated_user() == "DanielBallardP"
+
+    assert calls == [
+        ("GET", "/repos/DanielBallardP/project-assistant/pulls/99"),
+        ("POST", "/graphql"),
+        ("PATCH", "/repos/DanielBallardP/project-assistant/pulls/99"),
+        (
+            "DELETE",
+            "/repos/DanielBallardP/project-assistant/issues/99/labels/needs-human-approval",
+        ),
+        ("GET", "/user"),
+    ]

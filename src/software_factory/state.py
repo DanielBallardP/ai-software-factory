@@ -130,6 +130,21 @@ class PullRequestResult(BaseModel):
     node_id: str | None = None
 
 
+class PullRequestStatus(BaseModel):
+    """Live GitHub Pull Request metadata used for SHA binding & outcome tracking."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+    number: int = Field(ge=1)
+    url: str = Field(min_length=1)
+    state: str = Field(min_length=1)
+    draft: bool = False
+    head_sha: str = ""
+    node_id: str | None = None
+    merged: bool = False
+    merged_at: str | None = None
+    merge_commit_sha: str | None = None
+
+
 ReviewerKind = Literal["security", "code_quality", "ui_ux"]
 FindingSeverity = Literal["blocking", "non_blocking"]
 
@@ -333,12 +348,17 @@ class FactoryState(TypedDict, total=False):
 
     issue_number: int
     issue: IssueInput
+    policy_hash: str
+    base_sha: str
     spec: SpecDocument
+    spec_hash: str
     spec_approved: bool
     spec_auto_approved: bool
+    spec_approved_by: str
     branch_name: str
     worktree_path: str
     diff: str
+    head_sha: str
     builder_notes: str
     builder_hit_step_limit: bool
     gate_report: GateReport
@@ -353,6 +373,8 @@ class FactoryState(TypedDict, total=False):
     pr: PullRequestResult
     risk_decision: RiskDecision | None
     hitl_approved: bool
+    hitl_approved_by: str
+    hitl_reason: str
     status: Literal[
         "intake",
         "needs_clarification",

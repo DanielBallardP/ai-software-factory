@@ -1,9 +1,11 @@
 """Command-line entrypoint for the AI Software Factory (`factory`)."""
 
 import argparse
+import getpass
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -16,7 +18,7 @@ from software_factory.config import (
     RuntimeSettings,
     load_repo_policy,
 )
-from software_factory.github_client import RestGitHubClient
+from software_factory.github_client import GitHubClientError, RestGitHubClient
 from software_factory.graph import (
     FactoryDependencies,
     build_factory_graph,
@@ -111,6 +113,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Reject the pending HITL gate and stop execution.",
     )
     resume_parser.add_argument(
+        "--reason",
+        type=str,
+        default="",
+        help="Optional approval or rejection rationale recorded in the audit trail.",
+    )
+    resume_parser.add_argument(
         "--config",
         type=Path,
         default=None,
@@ -154,6 +162,41 @@ def _prompt_yes_no(prompt: str, input_fn: InputFn) -> bool:
     return answer in {"y", "yes"}
 
 
+def _resolve_cli_actor(github_client: Any = None) -> str:
+    """Resolve human actor identity from GitHub /user, falling back to OS username."""
+    get_user = getattr(github_client, "get_authenticated_user", None)
+    if callable(get_user):
+        with suppress(GitHubClientError, ValueError, RuntimeError):
+            login = str(get_user()).strip()
+            if login:
+                return login
+    try:
+        os_user = getpass.getuser().strip()
+        if os_user:
+            return os_user
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _build_decision_payload(
+    *,
+    approved: bool,
+    actor: str = "",
+    reason: str = "",
+    auto_approved: bool = False,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "approved": approved,
+        "auto_approved": auto_approved,
+    }
+    if actor.strip():
+        payload["actor"] = actor.strip()
+    if reason.strip():
+        payload["reason"] = reason.strip()
+    return payload
+
+
 def _print_interrupt_payload(
     payload: Any,
     *,
@@ -166,9 +209,12 @@ def _print_interrupt_payload(
         issue_title = payload.get("issue_title", "")
         spec_md = payload.get("spec_markdown", "")
         requested_deps = payload.get("requested_dependencies") or []
+        spec_hash = payload.get("spec_hash", "")
         output_fn(
             f"\n--- Spec Sign-Off Required (Issue #{issue_num}: {issue_title}) ---"
         )
+        if spec_hash:
+            output_fn(f"Spec SHA-256: {spec_hash[:12]}")
         if requested_deps:
             output_fn(
                 "Requested new dependencies (human approval required): "
@@ -180,6 +226,7 @@ def _print_interrupt_payload(
         issue_num = payload.get("issue_number")
         issue_title = payload.get("issue_title", "")
         pr_url = payload.get("pr_url")
+        head_sha = payload.get("head_sha", "")
         risk_md = payload.get("risk_markdown", "")
         output_fn(
             f"\n--- HIGH RISK Human Sign-Off Required "
@@ -187,6 +234,8 @@ def _print_interrupt_payload(
         )
         if pr_url:
             output_fn(f"Pull Request: {pr_url}")
+        if head_sha:
+            output_fn(f"Verified Head SHA: {head_sha}")
         output_fn(str(risk_md))
         output_fn("-" * 60)
     else:
@@ -208,6 +257,7 @@ def _handle_interrupts(
     thread_id: str,
     auto_approve_spec: bool,
     no_wait: bool,
+    actor: str = "",
     input_fn: InputFn,
     output_fn: OutputFn,
 ) -> tuple[dict[str, Any], bool]:
@@ -229,7 +279,13 @@ def _handle_interrupts(
             if auto_approve_spec and not requested_deps:
                 output_fn("Auto-approving Stage 2 specification (--auto-approve-spec).")
                 result = graph.invoke(
-                    Command(resume={"approved": True, "auto_approved": True}),
+                    Command(
+                        resume=_build_decision_payload(
+                            approved=True,
+                            actor=actor or "auto",
+                            auto_approved=True,
+                        )
+                    ),
                     config=thread_config,
                 )
             else:
@@ -246,7 +302,16 @@ def _handle_interrupts(
                     "Approve specification and start Builder? [y/N]: ",
                     input_fn,
                 )
-                result = graph.invoke(Command(resume=approved), config=thread_config)
+                result = graph.invoke(
+                    Command(
+                        resume=_build_decision_payload(
+                            approved=approved,
+                            actor=actor,
+                            auto_approved=False,
+                        )
+                    ),
+                    config=thread_config,
+                )
         elif kind == "high_risk_approval":
             _print_interrupt_payload(
                 payload, thread_id=thread_id, no_wait=no_wait, output_fn=output_fn
@@ -257,10 +322,28 @@ def _handle_interrupts(
                 "Grant human sign-off for this HIGH RISK PR? [y/N]: ",
                 input_fn,
             )
-            result = graph.invoke(Command(resume=approved), config=thread_config)
+            result = graph.invoke(
+                Command(
+                    resume=_build_decision_payload(
+                        approved=approved,
+                        actor=actor,
+                        auto_approved=False,
+                    )
+                ),
+                config=thread_config,
+            )
         else:
             output_fn(f"Unhandled graph interrupt: {payload!r}; aborting fail-closed.")
-            result = graph.invoke(Command(resume=False), config=thread_config)
+            result = graph.invoke(
+                Command(
+                    resume=_build_decision_payload(
+                        approved=False,
+                        actor=actor,
+                        auto_approved=False,
+                    )
+                ),
+                config=thread_config,
+            )
     return result, False
 
 
@@ -395,6 +478,17 @@ def _finalize_cli_outcome(
 
     if status == "rejected":
         output_fn(f"Rejected: {error or 'Intake or sign-off rejected.'}")
+        if worktree_str and not keep_worktree and not dry_run:
+            try:
+                worktree_path = Path(worktree_str)
+                worktree_manager.remove_worktree(worktree_path)
+                cleanup_vol = getattr(command_runner, "cleanup_worktree_volume", None)
+                if callable(cleanup_vol):
+                    cleanup_vol(worktree_path)
+            except SandboxError as exc:
+                output_fn(f"Warning: Failed to clean up worktree: {exc}")
+        elif worktree_str:
+            output_fn(f"Worktree preserved for inspection: {worktree_str}")
         return 2
 
     output_fn(f"Escalated: {error or 'Workflow requires human attention.'}")
@@ -484,6 +578,7 @@ def _run_command(
         )
         graph = build_factory_graph(deps, checkpointer=checkpointer)
         thread_config = {"configurable": {"thread_id": thread_id}}
+        actor = _resolve_cli_actor(None if args.dry_run else github_client)
 
         initial = graph.invoke({"issue_number": args.issue}, config=thread_config)
         final_state, paused = _handle_interrupts(
@@ -493,6 +588,7 @@ def _run_command(
             thread_id=thread_id,
             auto_approve_spec=args.auto_approve_spec,
             no_wait=args.no_wait,
+            actor=actor,
             input_fn=input_fn,
             output_fn=output_fn,
         )
@@ -581,9 +677,21 @@ def _resume_command(
             )
             return 1
 
+        actor = _resolve_cli_actor(None if args.dry_run else github_client)
+        reason = (getattr(args, "reason", "") or "").strip()
         action = "Approving" if approved else "Rejecting"
         output_fn(f"{action} pending HITL checkpoint on thread '{thread_id}'...")
-        resumed = graph.invoke(Command(resume=approved), config=thread_config)
+        resumed = graph.invoke(
+            Command(
+                resume=_build_decision_payload(
+                    approved=approved,
+                    actor=actor,
+                    reason=reason,
+                    auto_approved=False,
+                )
+            ),
+            config=thread_config,
+        )
         final_state, paused = _handle_interrupts(
             graph,
             resumed,
@@ -591,6 +699,7 @@ def _resume_command(
             thread_id=thread_id,
             auto_approve_spec=False,
             no_wait=args.no_wait,
+            actor=actor,
             input_fn=input_fn,
             output_fn=output_fn,
         )

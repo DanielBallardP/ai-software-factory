@@ -8,6 +8,8 @@ Wires Stage 1 (Authorized Intake) -> Stage 2 (Spec-Writer + interrupt() sign-off
    -> LOW RISK Auto-Merge PR OR HIGH RISK PR + durable interrupt() HITL Gateway).
 """
 
+import hashlib
+import json
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -80,6 +82,8 @@ from software_factory.visual_probe import VisualProbe, should_run_ui_review
 
 _MAX_COMMIT_SUBJECT_LEN = 72
 HIGH_RISK_LABEL = "needs-human-approval"
+HIGH_RISK_APPROVED_LABEL = "human-approved"
+REJECTED_LABEL = "rejected"
 
 ALLOWED_MSGPACK_MODULES: tuple[tuple[str, str], ...] = (
     ("software_factory.state", "IssueInput"),
@@ -87,6 +91,7 @@ ALLOWED_MSGPACK_MODULES: tuple[tuple[str, str], ...] = (
     ("software_factory.state", "CommandResult"),
     ("software_factory.state", "GateReport"),
     ("software_factory.state", "PullRequestResult"),
+    ("software_factory.state", "PullRequestStatus"),
     ("software_factory.state", "ReviewFinding"),
     ("software_factory.state", "ReviewerOutput"),
     ("software_factory.state", "SynthesizedReview"),
@@ -96,6 +101,33 @@ ALLOWED_MSGPACK_MODULES: tuple[tuple[str, str], ...] = (
     ("software_factory.state", "RunCostReport"),
     ("software_factory.state", "RiskDecision"),
 )
+
+
+def compute_spec_hash(spec: SpecDocument) -> str:
+    """Return canonical SHA-256 hex digest of a SpecDocument."""
+    canonical = json.dumps(
+        spec.model_dump(mode="json"),
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_policy_hash(policy: RepoPolicyConfig) -> str:
+    """Return canonical SHA-256 hex digest of a RepoPolicyConfig."""
+    canonical = json.dumps(
+        policy.model_dump(mode="json"),
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _normalize_rel_path(path: str) -> str:
+    cleaned = path.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
 
 
 def build_checkpoint_serializer() -> JsonPlusSerializer:
@@ -178,6 +210,10 @@ def format_pr_body(
     risk_decision: RiskDecision | None = None,
     diff: str = "",
     cost_report: RunCostReport | None = None,
+    policy_hash: str = "",
+    base_sha: str = "",
+    spec_hash: str = "",
+    head_sha: str = "",
     escalated: bool = False,
     escalation_reason: str = "",
 ) -> str:
@@ -233,6 +269,18 @@ def format_pr_body(
         risk_md = format_risk_markdown(risk_decision, diff_stats=stats)
         sections.append(f"### Stage 5 Risk Governance\n\n{risk_md}")
 
+    provenance_rows: list[str] = []
+    if base_sha:
+        provenance_rows.append(f"- **Base SHA:** `{base_sha}`")
+    if head_sha:
+        provenance_rows.append(f"- **Head SHA:** `{head_sha}`")
+    if spec_hash:
+        provenance_rows.append(f"- **Spec Hash (SHA-256):** `{spec_hash}`")
+    if policy_hash:
+        provenance_rows.append(f"- **Policy Hash (SHA-256):** `{policy_hash}`")
+    if provenance_rows:
+        sections.append("### Governance Provenance\n\n" + "\n".join(provenance_rows))
+
     sections.append(f"### LLMOps Usage & Cost\n\n{format_cost_markdown(cost_report)}")
 
     return "\n\n".join(sections)
@@ -250,6 +298,22 @@ def _is_approved(decision: Any) -> bool:
 def _is_auto_approved(decision: Any) -> bool:
     """Return True if a spec approval payload was auto-approved without human review."""
     return isinstance(decision, dict) and decision.get("auto_approved") is True
+
+
+def _extract_decision_actor(decision: Any) -> str:
+    if isinstance(decision, dict):
+        actor = decision.get("actor")
+        if isinstance(actor, str):
+            return actor.strip()
+    return ""
+
+
+def _extract_decision_reason(decision: Any) -> str:
+    if isinstance(decision, dict):
+        reason = decision.get("reason")
+        if isinstance(reason, str):
+            return reason.strip()
+    return ""
 
 
 def build_factory_graph(
@@ -311,6 +375,7 @@ def build_factory_graph(
                 deps.policy.clone_url,
                 default_branch=deps.policy.default_branch,
             )
+            base_sha = deps.worktree_manager.get_head_sha(base_repo)
             spec = run_spec_writer(
                 issue=issue,
                 repo_root=base_repo,
@@ -321,7 +386,12 @@ def build_factory_graph(
         except (SandboxError, SpecWriterError) as exc:
             return {"status": "escalated", "error": str(exc)}
 
-        update: dict[str, Any] = {"spec": spec}
+        update: dict[str, Any] = {
+            "spec": spec,
+            "base_sha": base_sha,
+            "spec_hash": compute_spec_hash(spec),
+            "policy_hash": compute_policy_hash(deps.policy),
+        }
         if usage_box:
             update["cost_report"] = RunCostReport(entries=usage_box)
         return update
@@ -342,7 +412,11 @@ def build_factory_graph(
     def spec_approval_node(state: FactoryState) -> dict[str, Any]:
         """Optional Stage 2 HITL sign-off gate using LangGraph interrupt()."""
         if not deps.policy.intake.require_spec_approval:
-            return {"spec_approved": True, "spec_auto_approved": True}
+            return {
+                "spec_approved": True,
+                "spec_auto_approved": True,
+                "spec_approved_by": "auto",
+            }
 
         issue = state["issue"]
         spec = state["spec"]
@@ -352,27 +426,37 @@ def build_factory_graph(
                 "issue_number": issue.number,
                 "issue_title": issue.title,
                 "requested_dependencies": list(spec.requested_dependencies),
+                "spec_hash": state.get("spec_hash", ""),
+                "policy_hash": state.get("policy_hash", ""),
+                "base_sha": state.get("base_sha", ""),
                 "spec_markdown": format_spec_markdown(spec),
             }
         )
 
+        actor = _extract_decision_actor(decision)
         if _is_approved(decision):
             auto = _is_auto_approved(decision)
             if auto and spec.requested_dependencies:
                 return {
                     "spec_approved": False,
                     "spec_auto_approved": True,
+                    "spec_approved_by": actor or "auto",
                     "status": "rejected",
                     "error": (
                         "Specifications requesting new dependencies require explicit "
                         "human sign-off and cannot be auto-approved."
                     ),
                 }
-            return {"spec_approved": True, "spec_auto_approved": auto}
+            return {
+                "spec_approved": True,
+                "spec_auto_approved": auto,
+                "spec_approved_by": actor or ("auto" if auto else "human"),
+            }
 
         return {
             "spec_approved": False,
             "spec_auto_approved": False,
+            "spec_approved_by": actor or "human",
             "status": "rejected",
             "error": "Specification rejected during human sign-off.",
         }
@@ -381,7 +465,38 @@ def build_factory_graph(
 
     def setup_worktree_node(state: FactoryState) -> dict[str, Any]:
         issue = state["issue"]
+        spec = state["spec"]
+        prev_base_sha = state.get("base_sha", "")
         try:
+            base_repo = deps.worktree_manager.ensure_base_clone(
+                deps.policy.clone_url,
+                default_branch=deps.policy.default_branch,
+            )
+            current_base_sha = deps.worktree_manager.get_head_sha(base_repo)
+            if prev_base_sha and prev_base_sha != current_base_sha:
+                changed_on_base = deps.worktree_manager.get_changed_files_between(
+                    base_repo,
+                    prev_base_sha,
+                    current_base_sha,
+                )
+                affected_set = {
+                    _normalize_rel_path(path)
+                    for path in spec.affected_files
+                    if path.strip()
+                }
+                drifted = sorted(set(changed_on_base) & affected_set)
+                if drifted:
+                    joined = ", ".join(drifted)
+                    return {
+                        "base_sha": current_base_sha,
+                        "status": "escalated",
+                        "error": (
+                            "Base branch moved on spec affected_files while paused "
+                            f"({prev_base_sha[:12]}..{current_base_sha[:12]}): "
+                            f"{joined}. Re-run spec generation against latest base."
+                        ),
+                    }
+
             worktree = deps.worktree_manager.create_worktree(
                 issue.number,
                 issue.title,
@@ -393,6 +508,7 @@ def build_factory_graph(
         return {
             "branch_name": worktree.branch,
             "worktree_path": str(worktree.path),
+            "base_sha": current_base_sha,
             "status": "building",
         }
 
@@ -735,19 +851,6 @@ def build_factory_graph(
         if deps.dry_run:
             return {"status": "pr_opened"}
 
-        body = format_pr_body(
-            issue=issue,
-            spec=spec,
-            gate_report=state.get("gate_report"),
-            builder_notes=state.get("builder_notes", ""),
-            rework_iterations=state.get("rework_iteration", 0),
-            synthesized_review=state.get("synthesized_review"),
-            reviewers_run=_active_reviewer_kinds(state),
-            risk_decision=state.get("risk_decision"),
-            diff=diff,
-            cost_report=state.get("cost_report"),
-            escalated=False,
-        )
         try:
             committed = deps.worktree_manager.commit_all(
                 worktree_path,
@@ -758,6 +861,24 @@ def build_factory_graph(
                     "status": "escalated",
                     "error": "Builder produced no file changes to commit.",
                 }
+            head_sha = deps.worktree_manager.get_head_sha(worktree_path)
+            body = format_pr_body(
+                issue=issue,
+                spec=spec,
+                gate_report=state.get("gate_report"),
+                builder_notes=state.get("builder_notes", ""),
+                rework_iterations=state.get("rework_iteration", 0),
+                synthesized_review=state.get("synthesized_review"),
+                reviewers_run=_active_reviewer_kinds(state),
+                risk_decision=state.get("risk_decision"),
+                diff=diff,
+                cost_report=state.get("cost_report"),
+                policy_hash=state.get("policy_hash", ""),
+                base_sha=state.get("base_sha", ""),
+                spec_hash=state.get("spec_hash", ""),
+                head_sha=head_sha,
+                escalated=False,
+            )
             deps.worktree_manager.push_branch(
                 worktree_path,
                 branch_name,
@@ -787,13 +908,13 @@ def build_factory_graph(
                 "PR opened, but node_id was missing so Auto-Merge was not enabled."
             )
 
-        update: dict[str, Any] = {"pr": pr, "status": "pr_opened"}
+        update: dict[str, Any] = {"pr": pr, "head_sha": head_sha, "status": "pr_opened"}
         if warning:
             update["error"] = warning
         return update
 
     def open_high_risk_pr_node(state: FactoryState) -> dict[str, Any]:
-        """Open HIGH RISK PR labeled needs-human-approval before HITL interrupt()."""
+        """Open Draft HIGH RISK PR labeled needs-human-approval before HITL."""
         issue = state["issue"]
         spec = state["spec"]
         worktree_path = Path(state["worktree_path"])
@@ -809,19 +930,6 @@ def build_factory_graph(
         if deps.dry_run:
             return {"status": "awaiting_human_approval"}
 
-        body = format_pr_body(
-            issue=issue,
-            spec=spec,
-            gate_report=state.get("gate_report"),
-            builder_notes=state.get("builder_notes", ""),
-            rework_iterations=state.get("rework_iteration", 0),
-            synthesized_review=state.get("synthesized_review"),
-            reviewers_run=_active_reviewer_kinds(state),
-            risk_decision=state.get("risk_decision"),
-            diff=diff,
-            cost_report=state.get("cost_report"),
-            escalated=False,
-        )
         try:
             committed = deps.worktree_manager.commit_all(
                 worktree_path,
@@ -832,6 +940,24 @@ def build_factory_graph(
                     "status": "escalated",
                     "error": "Builder produced no file changes to commit.",
                 }
+            head_sha = deps.worktree_manager.get_head_sha(worktree_path)
+            body = format_pr_body(
+                issue=issue,
+                spec=spec,
+                gate_report=state.get("gate_report"),
+                builder_notes=state.get("builder_notes", ""),
+                rework_iterations=state.get("rework_iteration", 0),
+                synthesized_review=state.get("synthesized_review"),
+                reviewers_run=_active_reviewer_kinds(state),
+                risk_decision=state.get("risk_decision"),
+                diff=diff,
+                cost_report=state.get("cost_report"),
+                policy_hash=state.get("policy_hash", ""),
+                base_sha=state.get("base_sha", ""),
+                spec_hash=state.get("spec_hash", ""),
+                head_sha=head_sha,
+                escalated=False,
+            )
             deps.worktree_manager.push_branch(
                 worktree_path,
                 branch_name,
@@ -842,7 +968,7 @@ def build_factory_graph(
                 body=body,
                 head=branch_name,
                 base=deps.policy.default_branch,
-                draft=False,
+                draft=True,
             )
         except (SandboxError, GitHubClientError) as exc:
             return {"status": "escalated", "error": str(exc)}
@@ -855,14 +981,22 @@ def build_factory_graph(
                 pr.number, deps.policy.intake.allowed_actors
             )
 
-        return {"pr": pr, "status": "awaiting_human_approval"}
+        return {
+            "pr": pr,
+            "head_sha": head_sha,
+            "status": "awaiting_human_approval",
+        }
 
     def hitl_approval_node(state: FactoryState) -> dict[str, Any]:
-        """Stage 5 HITL gateway — pauses durably via interrupt() for human sign-off."""
+        """Stage 5 HITL gateway — SHA-bound effect boundary via interrupt()."""
         issue = state["issue"]
         pr = state.get("pr")
         risk_decision = state.get("risk_decision")
         diff = state.get("diff", "")
+        expected_head_sha = state.get("head_sha", "")
+        spec_hash = state.get("spec_hash", "")
+        policy_hash = state.get("policy_hash", "")
+        base_sha = state.get("base_sha", "")
 
         decision = interrupt(
             {
@@ -871,6 +1005,10 @@ def build_factory_graph(
                 "issue_title": issue.title,
                 "pr_number": pr.number if pr is not None else None,
                 "pr_url": pr.url if pr is not None else None,
+                "head_sha": expected_head_sha,
+                "base_sha": base_sha,
+                "spec_hash": spec_hash,
+                "policy_hash": policy_hash,
                 "risk_markdown": format_risk_markdown(
                     risk_decision,
                     diff_stats=compute_diff_stats(diff) if diff.strip() else None,
@@ -878,19 +1016,147 @@ def build_factory_graph(
             }
         )
 
+        actor = _extract_decision_actor(decision) or "human"
+        reason = _extract_decision_reason(decision)
+
         if _is_approved(decision):
+            updated_pr = pr
             if not deps.dry_run and pr is not None:
+                try:
+                    live_pr = deps.github_client.get_pull_request(pr.number)
+                except GitHubClientError as exc:
+                    return {
+                        "hitl_approved": False,
+                        "hitl_approved_by": actor,
+                        "hitl_reason": reason,
+                        "status": "escalated",
+                        "error": (
+                            f"Failed to verify live PR #{pr.number} before "
+                            f"applying approval: {exc}"
+                        ),
+                    }
+
+                if live_pr.state.lower() != "open":
+                    return {
+                        "hitl_approved": False,
+                        "hitl_approved_by": actor,
+                        "hitl_reason": reason,
+                        "status": "escalated",
+                        "error": (
+                            f"Cannot approve PR #{pr.number}: live state on GitHub "
+                            f"is {live_pr.state!r} (expected 'open')."
+                        ),
+                    }
+
+                if not expected_head_sha or live_pr.head_sha != expected_head_sha:
+                    return {
+                        "hitl_approved": False,
+                        "hitl_approved_by": actor,
+                        "hitl_reason": reason,
+                        "status": "escalated",
+                        "error": (
+                            f"SHA drift detected on PR #{pr.number}: expected head "
+                            f"SHA {expected_head_sha or '(missing)'} but GitHub "
+                            f"reports {live_pr.head_sha or '(missing)'}. Approval "
+                            "refused fail-closed."
+                        ),
+                    }
+
+                if live_pr.draft:
+                    node_id = live_pr.node_id or pr.node_id
+                    if not node_id:
+                        return {
+                            "hitl_approved": False,
+                            "hitl_approved_by": actor,
+                            "hitl_reason": reason,
+                            "status": "escalated",
+                            "error": (
+                                f"Cannot mark Draft PR #{pr.number} ready for "
+                                "review: missing GraphQL node_id."
+                            ),
+                        }
+                    try:
+                        deps.github_client.mark_pr_ready_for_review(node_id)
+                    except (GitHubClientError, ValueError) as exc:
+                        return {
+                            "hitl_approved": False,
+                            "hitl_approved_by": actor,
+                            "hitl_reason": reason,
+                            "status": "escalated",
+                            "error": (
+                                f"Failed to mark PR #{pr.number} ready for review: "
+                                f"{exc}"
+                            ),
+                        }
+
+                updated_pr = pr.model_copy(update={"draft": False})
+                with suppress(GitHubClientError):
+                    deps.github_client.remove_label(pr.number, HIGH_RISK_LABEL)
+                with suppress(GitHubClientError):
+                    deps.github_client.add_labels(pr.number, [HIGH_RISK_APPROVED_LABEL])
+
+                audit_lines = [
+                    "Human sign-off granted via AI Software Factory HITL gateway.",
+                    f"- **Approved By:** `{actor}`",
+                    f"- **Verified Head SHA:** `{expected_head_sha}`",
+                ]
+                if spec_hash:
+                    audit_lines.append(f"- **Spec Hash:** `{spec_hash}`")
+                if policy_hash:
+                    audit_lines.append(f"- **Policy Hash:** `{policy_hash}`")
+                if reason:
+                    audit_lines.append(f"- **Reason:** {reason}")
                 with suppress(GitHubClientError):
                     deps.github_client.post_issue_comment(
                         pr.number,
-                        "Human sign-off granted via AI Software Factory HITL gateway.",
+                        "\n".join(audit_lines),
                     )
-            return {"hitl_approved": True, "status": "pr_opened"}
 
+            update: dict[str, Any] = {
+                "hitl_approved": True,
+                "hitl_approved_by": actor,
+                "hitl_reason": reason,
+                "status": "pr_opened",
+            }
+            if updated_pr is not None:
+                update["pr"] = updated_pr
+            return update
+
+        close_warning = ""
+        if not deps.dry_run and pr is not None:
+            reject_lines = [
+                "High-risk PR rejected via AI Software Factory HITL gateway.",
+                f"- **Rejected By:** `{actor}`",
+            ]
+            if expected_head_sha:
+                reject_lines.append(f"- **Head SHA:** `{expected_head_sha}`")
+            if reason:
+                reject_lines.append(f"- **Reason:** {reason}")
+            with suppress(GitHubClientError):
+                deps.github_client.post_issue_comment(
+                    pr.number,
+                    "\n".join(reject_lines),
+                )
+            try:
+                deps.github_client.close_pull_request(pr.number)
+            except GitHubClientError as exc:
+                close_warning = f" (Failed to close PR #{pr.number}: {exc})"
+            with suppress(GitHubClientError):
+                deps.github_client.remove_label(pr.number, HIGH_RISK_LABEL)
+            with suppress(GitHubClientError):
+                deps.github_client.add_labels(pr.number, [REJECTED_LABEL])
+
+        error_msg = "High-risk PR rejected during human sign-off."
+        if reason:
+            error_msg += f" Reason: {reason}"
+        if close_warning:
+            error_msg += close_warning
         return {
             "hitl_approved": False,
+            "hitl_approved_by": actor,
+            "hitl_reason": reason,
             "status": "rejected",
-            "error": "High-risk PR rejected during human sign-off.",
+            "error": error_msg,
         }
 
     def escalate_node(state: FactoryState) -> dict[str, Any]:
@@ -912,20 +1178,6 @@ def build_factory_graph(
             return {"status": "escalated", "error": reason}
 
         worktree_path = Path(worktree_str)
-        body = format_pr_body(
-            issue=issue,
-            spec=spec,
-            gate_report=state.get("gate_report"),
-            builder_notes=state.get("builder_notes", ""),
-            rework_iterations=state.get("rework_iteration", 0),
-            synthesized_review=state.get("synthesized_review"),
-            reviewers_run=_active_reviewer_kinds(state),
-            risk_decision=state.get("risk_decision"),
-            diff=state.get("diff", ""),
-            cost_report=state.get("cost_report"),
-            escalated=True,
-            escalation_reason=reason,
-        )
         try:
             committed = deps.worktree_manager.commit_all(
                 worktree_path,
@@ -933,6 +1185,25 @@ def build_factory_graph(
             )
             if not committed:
                 return {"status": "escalated", "error": reason}
+            head_sha = deps.worktree_manager.get_head_sha(worktree_path)
+            body = format_pr_body(
+                issue=issue,
+                spec=spec,
+                gate_report=state.get("gate_report"),
+                builder_notes=state.get("builder_notes", ""),
+                rework_iterations=state.get("rework_iteration", 0),
+                synthesized_review=state.get("synthesized_review"),
+                reviewers_run=_active_reviewer_kinds(state),
+                risk_decision=state.get("risk_decision"),
+                diff=state.get("diff", ""),
+                cost_report=state.get("cost_report"),
+                policy_hash=state.get("policy_hash", ""),
+                base_sha=state.get("base_sha", ""),
+                spec_hash=state.get("spec_hash", ""),
+                head_sha=head_sha,
+                escalated=True,
+                escalation_reason=reason,
+            )
             deps.worktree_manager.push_branch(
                 worktree_path,
                 branch_name,
@@ -951,7 +1222,12 @@ def build_factory_graph(
                 "error": f"{reason} (Escalation Draft PR failed: {exc})",
             }
 
-        return {"pr": pr, "status": "escalated", "error": reason}
+        return {
+            "pr": pr,
+            "head_sha": head_sha,
+            "status": "escalated",
+            "error": reason,
+        }
 
     # --- Routing ---
 
