@@ -165,9 +165,15 @@ def _print_interrupt_payload(
         issue_num = payload.get("issue_number")
         issue_title = payload.get("issue_title", "")
         spec_md = payload.get("spec_markdown", "")
+        requested_deps = payload.get("requested_dependencies") or []
         output_fn(
             f"\n--- Spec Sign-Off Required (Issue #{issue_num}: {issue_title}) ---"
         )
+        if requested_deps:
+            output_fn(
+                "Requested new dependencies (human approval required): "
+                + ", ".join(str(dep) for dep in requested_deps)
+            )
         output_fn(str(spec_md))
         output_fn("-" * 60)
     elif isinstance(payload, dict) and payload.get("kind") == "high_risk_approval":
@@ -215,17 +221,32 @@ def _handle_interrupts(
             _print_interrupt_payload(
                 payload, thread_id=thread_id, no_wait=no_wait, output_fn=output_fn
             )
-            if auto_approve_spec:
+            requested_deps = (
+                payload.get("requested_dependencies")
+                if isinstance(payload, dict)
+                else None
+            ) or []
+            if auto_approve_spec and not requested_deps:
                 output_fn("Auto-approving Stage 2 specification (--auto-approve-spec).")
-                approved = True
-            elif no_wait:
-                return result, True
+                result = graph.invoke(
+                    Command(resume={"approved": True, "auto_approved": True}),
+                    config=thread_config,
+                )
             else:
+                if auto_approve_spec and requested_deps:
+                    output_fn(
+                        "Cannot auto-approve Stage 2 specification: requested "
+                        "dependencies require explicit human sign-off ("
+                        + ", ".join(str(dep) for dep in requested_deps)
+                        + ")."
+                    )
+                if no_wait:
+                    return result, True
                 approved = _prompt_yes_no(
                     "Approve specification and start Builder? [y/N]: ",
                     input_fn,
                 )
-            result = graph.invoke(Command(resume=approved), config=thread_config)
+                result = graph.invoke(Command(resume=approved), config=thread_config)
         elif kind == "high_risk_approval":
             _print_interrupt_payload(
                 payload, thread_id=thread_id, no_wait=no_wait, output_fn=output_fn

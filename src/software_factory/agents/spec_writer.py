@@ -50,6 +50,9 @@ Security & scoping rules:
 4. Otherwise set `status` to `"ready"` with:
    - `summary`: concise summary of the change
    - `affected_files`: exact relative paths to create or modify
+   - `requested_dependencies`: exact PyPI package names ONLY if new third-party
+     Python packages must be added to `pyproject.toml` (never VCS/HTTP URLs or local
+     paths; leave empty `[]` when existing dependencies suffice)
    - `technical_plan`: ordered, concrete implementation steps
    - `acceptance_criteria`: observable, testable requirements
    - `test_plan`: specific unit/integration tests to add or update
@@ -340,16 +343,18 @@ def format_spec_markdown(spec: SpecDocument) -> str:
     tests = _bullets(spec.test_plan)
     ui_flag = "Yes" if spec.ui_impact else "No"
 
-    return (
-        "### Specification Summary\n\n"
-        f"{spec.summary}\n\n"
-        f"**UI Impact:** {ui_flag}\n\n"
-        "#### Affected Files\n"
-        f"{affected}\n\n"
-        "#### Technical Plan\n"
-        f"{plan}\n\n"
-        "#### Acceptance Criteria\n"
-        f"{criteria}\n\n"
-        "#### Test Plan\n"
-        f"{tests}"
+    sections = [
+        f"### Specification Summary\n\n{spec.summary}\n\n**UI Impact:** {ui_flag}",
+        f"#### Affected Files\n{affected}",
+    ]
+    if spec.requested_dependencies:
+        deps = _bullets([f"`{dep}`" for dep in spec.requested_dependencies])
+        sections.append(f"#### Requested Dependencies\n{deps}")
+    sections.extend(
+        [
+            f"#### Technical Plan\n{plan}",
+            f"#### Acceptance Criteria\n{criteria}",
+            f"#### Test Plan\n{tests}",
+        ]
     )
+    return "\n\n".join(sections)

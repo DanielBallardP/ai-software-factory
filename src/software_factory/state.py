@@ -24,6 +24,7 @@ class SpecDocument(BaseModel):
     summary: str = Field(min_length=1)
     clarifying_questions: list[str] = Field(default_factory=list)
     affected_files: list[str] = Field(default_factory=list)
+    requested_dependencies: list[str] = Field(default_factory=list)
     technical_plan: list[str] = Field(default_factory=list)
     acceptance_criteria: list[str] = Field(default_factory=list)
     test_plan: list[str] = Field(default_factory=list)
@@ -32,6 +33,9 @@ class SpecDocument(BaseModel):
     @model_validator(mode="after")
     def validate_status_invariants(self) -> "SpecDocument":
         self.clarifying_questions = [q for q in self.clarifying_questions if q.strip()]
+        self.requested_dependencies = [
+            dep.strip() for dep in self.requested_dependencies if dep.strip()
+        ]
         self.technical_plan = [step for step in self.technical_plan if step.strip()]
         self.acceptance_criteria = [ac for ac in self.acceptance_criteria if ac.strip()]
 
@@ -331,6 +335,7 @@ class FactoryState(TypedDict, total=False):
     issue: IssueInput
     spec: SpecDocument
     spec_approved: bool
+    spec_auto_approved: bool
     branch_name: str
     worktree_path: str
     diff: str

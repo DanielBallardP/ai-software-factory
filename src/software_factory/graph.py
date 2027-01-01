@@ -247,6 +247,11 @@ def _is_approved(decision: Any) -> bool:
     return False
 
 
+def _is_auto_approved(decision: Any) -> bool:
+    """Return True if a spec approval payload was auto-approved without human review."""
+    return isinstance(decision, dict) and decision.get("auto_approved") is True
+
+
 def build_factory_graph(
     deps: FactoryDependencies,
     *,
@@ -337,7 +342,7 @@ def build_factory_graph(
     def spec_approval_node(state: FactoryState) -> dict[str, Any]:
         """Optional Stage 2 HITL sign-off gate using LangGraph interrupt()."""
         if not deps.policy.intake.require_spec_approval:
-            return {"spec_approved": True}
+            return {"spec_approved": True, "spec_auto_approved": True}
 
         issue = state["issue"]
         spec = state["spec"]
@@ -346,15 +351,28 @@ def build_factory_graph(
                 "kind": "spec_approval",
                 "issue_number": issue.number,
                 "issue_title": issue.title,
+                "requested_dependencies": list(spec.requested_dependencies),
                 "spec_markdown": format_spec_markdown(spec),
             }
         )
 
         if _is_approved(decision):
-            return {"spec_approved": True}
+            auto = _is_auto_approved(decision)
+            if auto and spec.requested_dependencies:
+                return {
+                    "spec_approved": False,
+                    "spec_auto_approved": True,
+                    "status": "rejected",
+                    "error": (
+                        "Specifications requesting new dependencies require explicit "
+                        "human sign-off and cannot be auto-approved."
+                    ),
+                }
+            return {"spec_approved": True, "spec_auto_approved": auto}
 
         return {
             "spec_approved": False,
+            "spec_auto_approved": False,
             "status": "rejected",
             "error": "Specification rejected during human sign-off.",
         }
@@ -400,6 +418,14 @@ def build_factory_graph(
                     "checks, and stop calling tools once finished."
                 )
 
+        approved_dependencies = list(deps.policy.sandbox.allowed_dependencies)
+        if (
+            state.get("spec_approved") is True
+            and not state.get("spec_auto_approved", False)
+            and spec.requested_dependencies
+        ):
+            approved_dependencies.extend(spec.requested_dependencies)
+
         try:
             result = run_builder(
                 issue=issue,
@@ -411,6 +437,7 @@ def build_factory_graph(
                 max_steps=deps.policy.budgets.max_builder_steps,
                 command_timeout_s=deps.policy.budgets.command_timeout_s,
                 allow_dependency_install=deps.policy.sandbox.allow_dependency_install,
+                approved_dependencies=approved_dependencies,
                 feedback=feedback,
                 existing_diff=state.get("diff") or None,
                 progress_fn=deps.progress_fn,

@@ -20,6 +20,9 @@ budgets:
 sandbox:
   image: "asf-project-assistant-sandbox:latest"
   network_disabled: true
+  # Networked `uv sync` is strictly gated: host-side TOML validation rejects
+  # build-system/index/VCS/path edits and only permits packages explicitly approved
+  # by a human in SpecDocument.requested_dependencies (or sandbox.allowed_dependencies).
   allow_dependency_install: true
   memory_limit: "2g"
   cpu_limit: 2.0
