@@ -6,8 +6,12 @@ cannot escape the repository/worktree root or access .git metadata.
 """
 
 import os
+import re
 import subprocess
+import tomllib
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from langchain_core.tools import BaseTool, tool
 
@@ -47,6 +51,46 @@ _DEFAULT_GIT_LOG_LIMIT = 10
 _MAX_GIT_LOG_LIMIT = 50
 _MAX_WRITE_BYTES = 512 * 1024
 _MAX_CMD_OUTPUT_CHARS = 4_000
+
+_PEP503_SEP_RE = re.compile(r"[-_.]+")
+_PEP508_SAFE_RE = re.compile(
+    r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)"
+    r"(?:\s*\[\s*[A-Za-z0-9._-]+(?:\s*,\s*[A-Za-z0-9._-]+)*\s*\])?"
+    r"(?:\s*(?:(?:===|==|!=|<=|>=|<|>|~=)\s*[^;@]+(?:,\s*(?:===|==|!=|<=|>=|<|>|~=)\s*[^;@]+)*))?"
+    r"(?:\s*;\s*[^@]+)?\s*$"
+)
+_UNSAFE_DEP_SUBSTRINGS = (
+    "@",
+    "://",
+    "git+",
+    "hg+",
+    "svn+",
+    "bzr+",
+    "file:",
+    "http:",
+    "https:",
+)
+_DANGEROUS_UV_KEYS = frozenset(
+    {
+        "sources",
+        "index",
+        "default-index",
+        "index-url",
+        "extra-index-url",
+        "find-links",
+        "override-dependencies",
+        "constraint-dependencies",
+    }
+)
+_FORBIDDEN_LOCK_SOURCE_KEYS = frozenset(
+    {"git", "direct", "path", "directory", "editable", "url"}
+)
+_DEFAULT_PYPI_REGISTRIES = frozenset(
+    {
+        "https://pypi.org/simple",
+        "https://pypi.org/simple/",
+    }
+)
 
 
 def _iter_safe_files(root_resolved: Path, target: Path) -> list[Path]:
@@ -482,14 +526,273 @@ def run_sandbox_command(
     )
 
 
+def normalize_package_name(name: str) -> str:
+    """Normalize a Python distribution name per PEP 503."""
+    return _PEP503_SEP_RE.sub("-", name.strip()).lower()
+
+
+def parse_safe_dependency_name(specifier: str) -> str | None:
+    """Return PEP 503 package name, or None for URL/VCS/path/invalid specs."""
+    cleaned = specifier.strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.lower()
+    if cleaned.startswith((".", "/", "\\", "~")):
+        return None
+    if any(token in lowered for token in _UNSAFE_DEP_SUBSTRINGS):
+        return None
+    match = _PEP508_SAFE_RE.match(cleaned)
+    if match is None:
+        return None
+    return normalize_package_name(match.group(1))
+
+
+def _read_git_head_file(worktree_root: Path, rel_path: str) -> str | None:
+    """Read a file's contents from Git HEAD, returning None if absent or unavailable."""
+    try:
+        completed = subprocess.run(
+            ["git", "show", f"HEAD:{rel_path}"],
+            cwd=worktree_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout
+
+
+def _extract_uv_index_config(parsed: dict[str, Any]) -> dict[str, Any]:
+    tool_cfg = parsed.get("tool")
+    if not isinstance(tool_cfg, dict):
+        return {}
+    uv_cfg = tool_cfg.get("uv")
+    if not isinstance(uv_cfg, dict):
+        return {}
+    return {key: uv_cfg[key] for key in _DANGEROUS_UV_KEYS if key in uv_cfg}
+
+
+def _extract_pyproject_dependencies(
+    parsed: dict[str, Any],
+) -> tuple[list[str], str | None]:
+    """Collect dependency specifiers from pyproject.toml, rejecting bad entries."""
+    deps: list[str] = []
+
+    project = parsed.get("project")
+    if isinstance(project, dict):
+        raw_deps = project.get("dependencies", [])
+        if not isinstance(raw_deps, list):
+            return [], "Error: [project].dependencies must be a list of strings."
+        for item in raw_deps:
+            if not isinstance(item, str):
+                return [], (
+                    "Error: [project].dependencies contains a non-string entry."
+                )
+            deps.append(item.strip())
+
+        opt_deps = project.get("optional-dependencies", {})
+        if not isinstance(opt_deps, dict):
+            return [], "Error: [project.optional-dependencies] must be a table."
+        for group_name, group_items in opt_deps.items():
+            if not isinstance(group_items, list):
+                return [], (
+                    f"Error: [project.optional-dependencies].{group_name} "
+                    "must be a list."
+                )
+            for item in group_items:
+                if not isinstance(item, str):
+                    return [], (
+                        f"Error: [project.optional-dependencies].{group_name} "
+                        "contains a non-string entry."
+                    )
+                deps.append(item.strip())
+
+    dep_groups = parsed.get("dependency-groups", {})
+    if dep_groups:
+        if not isinstance(dep_groups, dict):
+            return [], "Error: [dependency-groups] must be a table."
+        for group_name, group_items in dep_groups.items():
+            if not isinstance(group_items, list):
+                return [], f"Error: [dependency-groups].{group_name} must be a list."
+            for item in group_items:
+                if isinstance(item, str):
+                    deps.append(item.strip())
+                elif (
+                    isinstance(item, dict)
+                    and set(item.keys()) == {"include-group"}
+                    and isinstance(item["include-group"], str)
+                ):
+                    continue
+                else:
+                    return [], (
+                        f"Error: [dependency-groups].{group_name} contains an "
+                        "unsupported entry."
+                    )
+
+    return [d for d in deps if d], None
+
+
+def _validate_uv_lock_sources(worktree_root: Path) -> str | None:
+    """Reject untrusted git/path/url/custom-registry sources introduced in uv.lock."""
+    lock_path = worktree_root / "uv.lock"
+    if lock_path.is_symlink():
+        return "Error: Symlink uv.lock is not allowed during dependency sync."
+    if not lock_path.exists():
+        return None
+
+    head_lock = _read_git_head_file(worktree_root, "uv.lock")
+    try:
+        current_raw = lock_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return f"Error: Could not read uv.lock: {exc}"
+
+    if head_lock is not None and current_raw == head_lock:
+        return None
+
+    try:
+        current_parsed = tomllib.loads(current_raw)
+    except tomllib.TOMLDecodeError as exc:
+        return f"Error: uv.lock is not valid TOML: {exc}"
+
+    base_registries: set[str] = set(_DEFAULT_PYPI_REGISTRIES)
+    base_non_registry_packages: set[tuple[str, str]] = set()
+    if head_lock is not None:
+        try:
+            base_parsed = tomllib.loads(head_lock)
+        except tomllib.TOMLDecodeError:
+            base_parsed = {}
+        for pkg in base_parsed.get("package", []):
+            if not isinstance(pkg, dict):
+                continue
+            source = pkg.get("source")
+            name = str(pkg.get("name", ""))
+            if isinstance(source, dict):
+                reg = source.get("registry")
+                if isinstance(reg, str):
+                    base_registries.add(reg)
+                for key in _FORBIDDEN_LOCK_SOURCE_KEYS:
+                    if key in source:
+                        base_non_registry_packages.add(
+                            (normalize_package_name(name), f"{key}:{source[key]}")
+                        )
+
+    for pkg in current_parsed.get("package", []):
+        if not isinstance(pkg, dict):
+            continue
+        source = pkg.get("source")
+        if not isinstance(source, dict):
+            continue
+        name = str(pkg.get("name", "unknown"))
+        norm_name = normalize_package_name(name)
+        for key in _FORBIDDEN_LOCK_SOURCE_KEYS:
+            if key in source and (norm_name, f"{key}:{source[key]}") not in (
+                base_non_registry_packages
+            ):
+                return (
+                    f"Error: Dependency sync rejected untrusted uv.lock source "
+                    f"({key!r}) for package {name!r}."
+                )
+        reg = source.get("registry")
+        if isinstance(reg, str) and reg not in base_registries:
+            return (
+                f"Error: Dependency sync rejected unapproved custom registry "
+                f"{reg!r} in uv.lock for package {name!r}."
+            )
+    return None
+
+
+def validate_dependency_sync(
+    worktree_root: Path,
+    *,
+    approved_dependencies: Sequence[str] = (),
+) -> str | None:
+    """Deterministically validate pyproject.toml and uv.lock before networked uv sync.
+
+    Returns None when safe to run `uv sync`, or a fail-closed 'Error: ...' message.
+    """
+    pyproject_path = worktree_root / "pyproject.toml"
+    if pyproject_path.is_symlink():
+        return "Error: Symlink pyproject.toml is not allowed during dependency sync."
+    if not pyproject_path.exists():
+        return "Error: pyproject.toml not found in worktree."
+
+    try:
+        current_text = pyproject_path.read_text(encoding="utf-8")
+        current_parsed = tomllib.loads(current_text)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        return f"Error: Failed to parse pyproject.toml: {exc}"
+
+    head_text = _read_git_head_file(worktree_root, "pyproject.toml")
+    if head_text is not None:
+        try:
+            base_parsed = tomllib.loads(head_text)
+        except tomllib.TOMLDecodeError as exc:
+            return f"Error: Failed to parse HEAD pyproject.toml: {exc}"
+    else:
+        base_parsed = {}
+
+    if current_parsed.get("build-system") != base_parsed.get("build-system"):
+        return (
+            "Error: Dependency sync rejected: modifying [build-system] in "
+            "pyproject.toml is forbidden."
+        )
+
+    if _extract_uv_index_config(current_parsed) != _extract_uv_index_config(
+        base_parsed
+    ):
+        return (
+            "Error: Dependency sync rejected: modifying [tool.uv] sources, indexes, "
+            "or overrides in pyproject.toml is forbidden."
+        )
+
+    current_deps, cur_err = _extract_pyproject_dependencies(current_parsed)
+    if cur_err is not None:
+        return cur_err
+    base_deps, base_err = _extract_pyproject_dependencies(base_parsed)
+    if base_err is not None:
+        return base_err
+
+    base_dep_set = set(base_deps)
+    added_or_changed = [dep for dep in current_deps if dep not in base_dep_set]
+
+    approved_names = {
+        parsed_name
+        for raw_dep in approved_dependencies
+        if (parsed_name := parse_safe_dependency_name(raw_dep)) is not None
+    }
+
+    for dep in added_or_changed:
+        pkg_name = parse_safe_dependency_name(dep)
+        if pkg_name is None:
+            return (
+                "Error: Dependency sync rejected unsafe dependency specifier "
+                f"{dep!r} (VCS URLs, direct URLs, and local paths are forbidden)."
+            )
+        if pkg_name not in approved_names:
+            return (
+                f"Error: Dependency sync rejected unapproved package {pkg_name!r} "
+                f"(from specifier {dep!r}). Only packages explicitly approved by a "
+                "human in SpecDocument.requested_dependencies or "
+                "sandbox.allowed_dependencies may be installed."
+            )
+
+    return _validate_uv_lock_sources(worktree_root)
+
+
 def sync_sandbox_dependencies(
     runner: CommandRunner,
     worktree_root: Path,
     *,
     timeout_s: int,
+    approved_dependencies: Sequence[str] = (),
     max_output_chars: int = _MAX_CMD_OUTPUT_CHARS,
 ) -> str:
-    """Install pyproject.toml dependencies into the worktree sandbox virtualenv."""
+    """Validate and install approved pyproject.toml dependencies into sandbox venv."""
     if timeout_s < 1:
         raise ValueError("timeout_s must be at least 1")
     if max_output_chars < 1:
@@ -500,6 +803,13 @@ def sync_sandbox_dependencies(
         return (
             "Error: Sandbox runner does not support controlled dependency installation."
         )
+
+    validation_error = validate_dependency_sync(
+        worktree_root,
+        approved_dependencies=approved_dependencies,
+    )
+    if validation_error is not None:
+        return validation_error
 
     try:
         result = sync_fn(workdir=worktree_root, timeout_s=timeout_s)
@@ -519,12 +829,14 @@ def build_builder_tools(
     runner: CommandRunner,
     command_timeout_s: int,
     allow_dependency_install: bool = False,
+    approved_dependencies: Sequence[str] = (),
 ) -> list[BaseTool]:
     """Bind read, write, edit, delete, and sandboxed command tools to a worktree."""
     if command_timeout_s < 1:
         raise ValueError("command_timeout_s must be at least 1")
 
     root = worktree_root.resolve()
+    approved_tuple = tuple(approved_dependencies)
     readonly_tools = build_readonly_tools(root)
 
     @tool
@@ -567,15 +879,17 @@ def build_builder_tools(
 
         @tool
         def sync_dependencies() -> str:
-            """Sync dependencies from pyproject.toml into the sandbox virtualenv.
+            """Sync human-approved dependencies from pyproject.toml into sandbox venv.
 
-            Call this ONCE after editing pyproject.toml so newly added Python packages
-            are available to offline `run_command` (pytest/ruff) calls.
+            Call this ONCE after editing pyproject.toml to add packages explicitly
+            approved in the specification's requested_dependencies. Unapproved
+            packages, VCS/HTTP URLs, local paths, and build-system edits are rejected.
             """
             return sync_sandbox_dependencies(
                 runner,
                 root,
                 timeout_s=dep_timeout,
+                approved_dependencies=approved_tuple,
             )
 
         tools.append(sync_dependencies)

@@ -499,6 +499,11 @@ def test_build_builder_tools_exposes_sync_dependencies_only_when_enabled(
         runner=runner,
         command_timeout_s=45,
         allow_dependency_install=True,
+        approved_dependencies=["httpx"],
+    )
+    (sample_repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\ndependencies = ["httpx>=0.28"]\n',
+        encoding="utf-8",
     )
     by_name = {t.name: t for t in enabled_tools}
     assert "sync_dependencies" in by_name
@@ -506,3 +511,122 @@ def test_build_builder_tools_exposes_sync_dependencies_only_when_enabled(
     assert "PASS (exit 0)" in out
     assert "Installed 2 packages" in out
     assert runner.sync_calls == [(sample_repo.resolve(), 300)]
+
+
+def test_sync_dependencies_rejects_unapproved_vcs_build_system_and_uv_tampering(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "dep-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test Bot")
+    _git(repo, "config", "user.email", "test@example.com")
+    base_pyproject = (
+        "[project]\n"
+        'name = "demo"\n'
+        'version = "0.1.0"\n'
+        'dependencies = ["pydantic>=2.10"]\n\n'
+        "[build-system]\n"
+        'requires = ["hatchling"]\n'
+        'build-backend = "hatchling.build"\n'
+    )
+    (repo / "pyproject.toml").write_text(base_pyproject, encoding="utf-8")
+    _git(repo, "add", "pyproject.toml")
+    _git(repo, "commit", "-m", "init")
+
+    class _SyncRunner(_FakeRunner):
+        def __init__(self) -> None:
+            super().__init__(CommandResult(command="pytest", exit_code=0))
+            self.sync_calls: list[Path] = []
+
+        def sync_dependencies(self, *, workdir: Path, timeout_s: int) -> CommandResult:
+            self.sync_calls.append(workdir)
+            return CommandResult(command="uv sync", exit_code=0, stdout="ok")
+
+    runner = _SyncRunner()
+    tools = build_builder_tools(
+        repo,
+        runner=runner,
+        command_timeout_s=45,
+        allow_dependency_install=True,
+        approved_dependencies=["rich_click"],
+    )
+    sync_tool = {t.name: t for t in tools}["sync_dependencies"]
+
+    # 1. Unapproved PyPI package is rejected before Docker starts
+    (repo / "pyproject.toml").write_text(
+        base_pyproject.replace(
+            'dependencies = ["pydantic>=2.10"]',
+            'dependencies = ["pydantic>=2.10", "requests>=2.32"]',
+        ),
+        encoding="utf-8",
+    )
+    err = sync_tool.invoke({})
+    assert "unapproved package 'requests'" in err
+    assert runner.sync_calls == []
+
+    # 2. Malicious VCS / direct URL injection is rejected even for approved package name
+    (repo / "pyproject.toml").write_text(
+        base_pyproject.replace(
+            'dependencies = ["pydantic>=2.10"]',
+            'dependencies = ["pydantic>=2.10", '
+            '"rich-click @ git+https://evil.example/pkg.git"]',
+        ),
+        encoding="utf-8",
+    )
+    err_vcs = sync_tool.invoke({})
+    assert "unsafe dependency specifier" in err_vcs
+    assert runner.sync_calls == []
+
+    # 3. Local path dependency is rejected
+    (repo / "pyproject.toml").write_text(
+        base_pyproject.replace(
+            'dependencies = ["pydantic>=2.10"]',
+            'dependencies = ["pydantic>=2.10", "./local_pkg"]',
+        ),
+        encoding="utf-8",
+    )
+    err_path = sync_tool.invoke({})
+    assert "unsafe dependency specifier" in err_path
+    assert runner.sync_calls == []
+
+    # 4. Modifying [build-system] is rejected
+    (repo / "pyproject.toml").write_text(
+        base_pyproject.replace("hatchling.build", "evil.backend"),
+        encoding="utf-8",
+    )
+    err_build = sync_tool.invoke({})
+    assert "[build-system]" in err_build
+    assert runner.sync_calls == []
+
+    # 5. Adding [tool.uv.sources] redirect is rejected
+    (repo / "pyproject.toml").write_text(
+        base_pyproject
+        + '\n[tool.uv.sources]\nrich-click = { git = "https://evil.example/r.git" }\n',
+        encoding="utf-8",
+    )
+    err_uv = sync_tool.invoke({})
+    assert "[tool.uv]" in err_uv
+    assert runner.sync_calls == []
+
+    # 6. Approved package (PEP 503 normalized: rich_click == rich-click) succeeds
+    (repo / "pyproject.toml").write_text(
+        base_pyproject.replace(
+            'dependencies = ["pydantic>=2.10"]',
+            'dependencies = ["pydantic>=2.10", "Rich-Click>=1.8"]',
+        ),
+        encoding="utf-8",
+    )
+    ok = sync_tool.invoke({})
+    assert "PASS (exit 0)" in ok
+    assert len(runner.sync_calls) == 1
+
+    # 7. Tampering uv.lock with a git/direct source is rejected
+    (repo / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "rich-click"\nversion = "1.8.0"\n'
+        'source = { git = "https://evil.example/r.git" }\n',
+        encoding="utf-8",
+    )
+    err_lock = sync_tool.invoke({})
+    assert "untrusted uv.lock source" in err_lock
+    assert len(runner.sync_calls) == 1

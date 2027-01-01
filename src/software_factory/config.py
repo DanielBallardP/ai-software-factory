@@ -61,8 +61,14 @@ class SandboxPolicy(BaseModel):
     image: str = Field(min_length=1)
     network_disabled: bool = True
     allow_dependency_install: bool = False
+    allowed_dependencies: list[str] = Field(default_factory=list)
     memory_limit: str = Field(default="2g", min_length=2)
     cpu_limit: float = Field(default=2.0, gt=0.0)
+
+    @field_validator("allowed_dependencies")
+    @classmethod
+    def normalize_allowed_dependencies(cls, deps: list[str]) -> list[str]:
+        return [dep.strip() for dep in deps if dep.strip()]
 
 
 class DeterministicGatePolicy(BaseModel):

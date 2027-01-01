@@ -1285,3 +1285,117 @@ def test_graph_builder_recovers_after_hitting_step_limit_on_first_attempt(
     assert res["status"] == "pr_opened"
     assert res["rework_iteration"] == 1
     assert res["builder_hit_step_limit"] is False
+
+
+def test_graph_dependency_sync_requires_human_spec_approval_not_auto_approve(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    """Specs requesting new dependencies cannot be auto-approved and gate sync."""
+    (git_repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\ndependencies = []\n',
+        encoding="utf-8",
+    )
+    _git(git_repo, "add", "pyproject.toml")
+    _git(git_repo, "commit", "-m", "add pyproject")
+
+    policy = _make_policy(require_spec_approval=True)
+    policy = policy.model_copy(
+        update={
+            "sandbox": policy.sandbox.model_copy(
+                update={"allow_dependency_install": True}
+            )
+        }
+    )
+    dep_spec = SpecDocument(
+        status="ready",
+        summary="Add httpx dependency",
+        affected_files=["pyproject.toml", "src/app.py"],
+        requested_dependencies=["httpx"],
+        technical_plan=["Add httpx to pyproject.toml and use it in src/app.py"],
+        acceptance_criteria=["httpx added"],
+        test_plan=["Run pytest"],
+    )
+
+    class _SyncCapableRunner(FakeCommandRunner):
+        def __init__(self, results: list[CommandResult]) -> None:
+            super().__init__(results)
+            self.sync_calls = 0
+
+        def sync_dependencies(self, *, workdir: Path, timeout_s: int) -> CommandResult:
+            self.sync_calls += 1
+            return CommandResult(command="uv sync", exit_code=0, stdout="synced")
+
+    # 1. Attempting to auto-approve a spec with requested_dependencies fails closed
+    gh1 = FakeGitHubClient(_make_issue())
+    wt1 = LocalWorktreeManager(git_repo, tmp_path / "wt1")
+    runner1 = _SyncCapableRunner(_passing_gate())
+    graph1 = build_factory_graph(
+        FactoryDependencies(
+            policy=policy,
+            github_client=gh1,
+            worktree_manager=wt1,
+            command_runner=runner1,
+            spec_model=FakeSpecModel(dep_spec),
+            builder_model=FakeBuilderModel([AIMessage(content="done")]),
+            review_model=FakeReviewModel(),
+            dry_run=True,
+        )
+    )
+    cfg1 = {"configurable": {"thread_id": "dep-auto-reject"}}
+    paused1 = graph1.invoke({"issue_number": 42}, config=cfg1)
+    assert paused1["__interrupt__"][0].value["requested_dependencies"] == ["httpx"]
+    rejected = graph1.invoke(
+        Command(resume={"approved": True, "auto_approved": True}),
+        config=cfg1,
+    )
+    assert rejected["status"] == "rejected"
+    assert "cannot be auto-approved" in rejected["error"]
+    assert runner1.sync_calls == 0
+
+    # 2. Explicit human sign-off permits syncing the approved package
+    gh2 = FakeGitHubClient(_make_issue())
+    wt2 = LocalWorktreeManager(git_repo, tmp_path / "wt2")
+    runner2 = _SyncCapableRunner(_passing_gate())
+    builder_msgs = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "write_file",
+                    "args": {
+                        "path": "pyproject.toml",
+                        "content": (
+                            '[project]\nname = "demo"\nversion = "0.1.0"\n'
+                            'dependencies = ["httpx>=0.28"]\n'
+                        ),
+                    },
+                    "id": "call-dep-1",
+                },
+                {
+                    "name": "sync_dependencies",
+                    "args": {},
+                    "id": "call-dep-2",
+                },
+            ],
+        ),
+        AIMessage(content="Added approved httpx dependency."),
+    ]
+    graph2 = build_factory_graph(
+        FactoryDependencies(
+            policy=policy,
+            github_client=gh2,
+            worktree_manager=wt2,
+            command_runner=runner2,
+            spec_model=FakeSpecModel(dep_spec),
+            builder_model=FakeBuilderModel(builder_msgs),
+            review_model=FakeReviewModel(),
+            dry_run=True,
+        )
+    )
+    cfg2 = {"configurable": {"thread_id": "dep-human-ok"}}
+    paused2 = graph2.invoke({"issue_number": 42}, config=cfg2)
+    assert paused2.get("__interrupt__")
+    paused_hr = graph2.invoke(Command(resume=True), config=cfg2)
+    # pyproject.toml change still triggers Stage 5 HIGH RISK HITL!
+    assert paused_hr.get("__interrupt__")[0].value["kind"] == "high_risk_approval"
+    assert runner2.sync_calls == 1

@@ -91,7 +91,12 @@ def test_cli_handle_interrupts_spec_high_risk_no_wait_and_unknown() -> None:
             self, cmd: Command[Any], *, config: dict[str, Any]
         ) -> dict[str, Any]:
             self.resumed.append(cmd.resume)
-            return {"status": "pr_opened" if cmd.resume is True else "rejected"}
+            approved = (
+                cmd.resume.get("approved") is True
+                if isinstance(cmd.resume, dict)
+                else cmd.resume is True
+            )
+            return {"status": "pr_opened" if approved else "rejected"}
 
     spec_interrupt = {
         "__interrupt__": [
@@ -168,7 +173,40 @@ def test_cli_handle_interrupts_spec_high_risk_no_wait_and_unknown() -> None:
     )
     assert paused_auto is False
     assert res_auto["status"] == "pr_opened"
-    assert g_auto.resumed == [True]
+    assert g_auto.resumed == [{"approved": True, "auto_approved": True}]
+
+    # --auto-approve-spec must NOT bypass human sign-off when spec requests deps
+    dep_spec_interrupt = {
+        "__interrupt__": [
+            SimpleNamespace(
+                value={
+                    "kind": "spec_approval",
+                    "issue_number": 7,
+                    "issue_title": "Add httpx",
+                    "requested_dependencies": ["httpx"],
+                    "spec_markdown": "### Spec",
+                }
+            )
+        ]
+    }
+    g_dep = _FakeInterruptGraph()
+    dep_prompts: list[str] = []
+    dep_out: list[str] = []
+    res_dep, paused_dep = _handle_interrupts(
+        g_dep,
+        dep_spec_interrupt,
+        thread_config=thread_cfg,
+        thread_id="issue-7",
+        auto_approve_spec=True,
+        no_wait=False,
+        input_fn=lambda p: (dep_prompts.append(p), "y")[1],
+        output_fn=dep_out.append,
+    )
+    assert paused_dep is False
+    assert res_dep["status"] == "pr_opened"
+    assert g_dep.resumed == [True]
+    assert len(dep_prompts) == 1
+    assert any("Cannot auto-approve" in ln for ln in dep_out)
 
     # Critical safety invariant: --auto-approve-spec NEVER bypasses Stage 5 HIGH RISK
     g_hr = _FakeInterruptGraph()

@@ -62,13 +62,14 @@ Security & engineering rules:
    files or apply independent edits in parallel) to conserve your step budget.
 4. Always add or update tests matching the Test Plan and run linters/tests via
    `run_command` before finishing.
-5. `run_command` executes offline (`--network=none`). If you add or update packages in
-   `pyproject.toml` and the `sync_dependencies` tool is available, call
-   `sync_dependencies` ONCE after editing `pyproject.toml` to install them into the
-   sandbox virtualenv — never try to download packages via `run_command`. Do NOT stall
-   trying to run scripts that require live external API keys or internet access inside
-   the offline sandbox; implement and unit-test them offline and note any live-only
-   benchmark step in your summary/docs.
+5. `run_command` executes offline (`--network=none`). If the approved specification
+   declares `requested_dependencies` and the `sync_dependencies` tool is available,
+   you may add ONLY those human-approved PyPI packages to `pyproject.toml` and call
+   `sync_dependencies` ONCE — unapproved packages, VCS/URL/path specs, and
+   `[build-system]` edits are rejected. Never try to download packages via
+   `run_command`. Do NOT stall trying to run scripts that require live external API keys
+   or internet access inside the offline sandbox; implement and unit-test them offline
+   and note any live-only benchmark step in your summary/docs.
 6. Keep changes tightly scoped to the specification — no unrelated refactoring or
    leftover debug files.
 7. Never touch `.git` metadata or run `git commit` / `git push`; the trusted host
@@ -312,6 +313,7 @@ def run_builder(
     max_steps: int = _DEFAULT_MAX_STEPS,
     command_timeout_s: int = _DEFAULT_COMMAND_TIMEOUT_S,
     allow_dependency_install: bool = False,
+    approved_dependencies: Sequence[str] = (),
     feedback: str | None = None,
     existing_diff: str | None = None,
     progress_fn: Callable[[str], None] | None = None,
@@ -331,6 +333,7 @@ def run_builder(
         runner=runner,
         command_timeout_s=command_timeout_s,
         allow_dependency_install=allow_dependency_install,
+        approved_dependencies=approved_dependencies,
     )
     tools_by_name = {tool_obj.name: tool_obj for tool_obj in tools}
     tool_model = model.bind_tools(tools)
