@@ -6,6 +6,7 @@ be downgraded by an LLM. Passing Step 5a only marks the PR as a low-risk candida
 for Stage 5b (Approver Agent) semantic confirmation.
 """
 
+from collections.abc import Sequence
 from pathlib import PurePosixPath
 
 from pydantic import BaseModel, Field
@@ -14,12 +15,24 @@ from software_factory.config import RiskPolicy
 from software_factory.state import (
     GateReport,
     RiskDecision,
+    SpecDocument,
     SynthesizedReview,
 )
 from software_factory.visual_probe import extract_changed_files
 
 # Blueprint Stage 5a: >= 2 rework iterations forces HIGH RISK.
 HIGH_RISK_REWORK_THRESHOLD = 2
+
+_TEST_FILE_PATTERNS: tuple[str, ...] = (
+    "tests/**",
+    "test/**",
+    "**/test_*.py",
+    "**/*_test.py",
+    "**/conftest.py",
+    "**/__tests__/**",
+    "**/*.test.*",
+    "**/*.spec.*",
+)
 
 # Always treat dependency manifests/lockfiles as high-risk even if omitted from YAML.
 DEPENDENCY_MANIFEST_PATTERNS: tuple[str, ...] = (
@@ -116,6 +129,37 @@ def _matching_paths(
     return matched
 
 
+def is_test_file(path: str) -> bool:
+    """Return True if path matches standard unit/integration test file conventions."""
+    cleaned = _normalize_path(path)
+    if not cleaned:
+        return False
+    posix = PurePosixPath(cleaned)
+    return any(posix.full_match(pattern) for pattern in _TEST_FILE_PATTERNS)
+
+
+def find_unmatched_policy_patterns(
+    tracked_files: Sequence[str],
+    patterns: Sequence[str],
+) -> list[str]:
+    """Return policy glob patterns that match zero tracked repository files."""
+    normalized_files = [
+        PurePosixPath(cleaned)
+        for raw in tracked_files
+        if (cleaned := _normalize_path(raw))
+    ]
+    unmatched: list[str] = []
+    for raw_pattern in patterns:
+        cleaned_pattern = _normalize_path(raw_pattern)
+        if not cleaned_pattern:
+            continue
+        if not any(
+            posix_file.full_match(cleaned_pattern) for posix_file in normalized_files
+        ):
+            unmatched.append(raw_pattern.strip())
+    return unmatched
+
+
 def evaluate_deterministic_risk(
     *,
     diff: str,
@@ -123,6 +167,7 @@ def evaluate_deterministic_risk(
     rework_iterations: int,
     gate_report: GateReport | None,
     synthesized_review: SynthesizedReview | None,
+    spec: SpecDocument | None = None,
 ) -> RiskDecision:
     """Evaluate deterministic blast-radius and safety rules (fail-closed).
 
@@ -158,6 +203,23 @@ def evaluate_deterministic_risk(
     if dep_hits:
         joined = ", ".join(f"`{path}`" for path in dep_hits)
         reasons.append(f"Modifies dependency manifest/lockfile(s): {joined}.")
+
+    if spec is not None and stats.changed_files:
+        normalized_spec_files = {
+            _normalize_path(path) for path in spec.affected_files if path.strip()
+        }
+        unexpected_files = [
+            cleaned
+            for raw_path in stats.changed_files
+            if (cleaned := _normalize_path(raw_path))
+            and cleaned not in normalized_spec_files
+            and not (policy.allow_unlisted_test_files and is_test_file(cleaned))
+        ]
+        if unexpected_files:
+            joined = ", ".join(f"`{path}`" for path in unexpected_files)
+            reasons.append(
+                f"Modifies file(s) outside approved spec affected_files: {joined}."
+            )
 
     if len(stats.changed_files) > policy.max_low_risk_files:
         reasons.append(

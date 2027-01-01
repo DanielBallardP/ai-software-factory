@@ -12,8 +12,10 @@ from software_factory.config import (
     DeterministicGatePolicy,
     IntakePolicy,
     RepoPolicyConfig,
+    RiskPolicy,
     RuntimeSettings,
     SandboxPolicy,
+    UIReviewPolicy,
 )
 from software_factory.state import (
     PullRequestResult,
@@ -729,3 +731,55 @@ def test_cli_doctor_reports_ok_and_missing_dependencies(
     fail_out: list[str] = []
     assert main(["doctor", "--config", str(cfg)], output_fn=fail_out.append) == 1
     assert any("[FAIL] Sandbox image missing" in line for line in fail_out)
+
+
+def test_cli_doctor_warns_on_unmatched_policy_globs_when_base_clone_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "policy.yaml"
+    cfg.write_text("placeholder", encoding="utf-8")
+    ws_dir = tmp_path / "ws"
+    base_repo = ws_dir / "repos" / "DanielBallardP" / "project-assistant"
+    (base_repo / ".git").mkdir(parents=True)
+
+    policy = _sample_policy().model_copy(
+        update={
+            "risk_policy": RiskPolicy(
+                max_low_risk_files=5,
+                max_low_risk_lines=250,
+                high_risk_paths=[
+                    "src/project_assistant/auth.py",
+                    "src/project_assistant/guardrails.py",
+                ],
+            ),
+            "ui_review": UIReviewPolicy(
+                watch_paths=["src/project_assistant/nonexistent_static/**"],
+                start_cmd="uv run uvicorn app:app --port 8000",
+                urls=["http://127.0.0.1:8000/"],
+            ),
+        }
+    )
+
+    monkeypatch.setattr(cli_module, "load_repo_policy", lambda _: policy)
+    monkeypatch.setattr(
+        cli_module,
+        "RuntimeSettings",
+        lambda: RuntimeSettings(
+            github_token="ghp_ok",
+            workspace_dir=ws_dir,
+            _env_file=None,
+        ),
+    )
+    monkeypatch.setattr(cli_module, "_check_cli_command", lambda cmd: (True, "ok"))
+    monkeypatch.setattr(
+        cli_module,
+        "_list_git_tracked_files",
+        lambda repo: ["src/project_assistant/auth.py", "README.md"],
+    )
+
+    out: list[str] = []
+    # Warnings must not fail offline doctor checks
+    assert main(["doctor", "--config", str(cfg)], output_fn=out.append) == 0
+    assert any("[WARN]" in line and "guardrails.py" in line for line in out)
+    assert any("[WARN]" in line and "nonexistent_static/**" in line for line in out)
+    assert not any("auth.py" in line and "[WARN]" in line for line in out)

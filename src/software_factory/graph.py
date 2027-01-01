@@ -811,6 +811,7 @@ def build_factory_graph(
             rework_iterations=state.get("rework_iteration", 0),
             gate_report=state.get("gate_report"),
             synthesized_review=state.get("synthesized_review"),
+            spec=state.get("spec"),
         )
         return {"risk_decision": decision}
 
