@@ -772,13 +772,19 @@ def test_graph_parallel_review_runs_ui_probe_only_when_ui_files_changed(
     wt_ui = LocalWorktreeManager(git_repo, tmp_path / "wt-ui")
     probe_ui = FakeVisualProbe()
     review_ui = FakeReviewModel()
+    ui_spec = _ready_spec().model_copy(
+        update={
+            "affected_files": ["src/project_assistant/static/app.js"],
+            "ui_impact": True,
+        }
+    )
     graph_ui = build_factory_graph(
         FactoryDependencies(
             policy=_make_policy(with_ui_review=True),
             github_client=gh_ui,
             worktree_manager=wt_ui,
             command_runner=FakeCommandRunner(_passing_gate()),
-            spec_model=FakeSpecModel(_ready_spec()),
+            spec_model=FakeSpecModel(ui_spec),
             builder_model=FakeBuilderModel(
                 _edit_file_responses(
                     "src/project_assistant/static/app.js",
@@ -1586,3 +1592,34 @@ def test_graph_stage2_resume_allows_base_branch_move_on_unrelated_files(
     assert res["status"] == "pr_opened"
     assert res["base_sha"] == expected_new_base
     assert res["base_sha"] != initial_base
+
+
+def test_graph_spec_to_diff_scope_drift_forces_high_risk_without_approver(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    """Modifying a non-test file outside spec.affected_files forces HIGH RISK."""
+    gh = FakeGitHubClient(_make_issue())
+    wt = LocalWorktreeManager(git_repo, tmp_path / "wt")
+    review_model = FakeReviewModel()
+    graph = build_factory_graph(
+        FactoryDependencies(
+            policy=_make_policy(),
+            github_client=gh,
+            worktree_manager=wt,
+            command_runner=FakeCommandRunner(_passing_gate()),
+            spec_model=FakeSpecModel(_ready_spec()),  # only allows src/app.py
+            builder_model=FakeBuilderModel(
+                _edit_file_responses("src/unexpected_helper.py", "X = 1\n")
+            ),
+            review_model=review_model,
+            dry_run=True,
+        ),
+        checkpointer=build_memory_checkpointer(),
+    )
+    cfg = {"configurable": {"thread_id": "scope-drift-42"}}
+    paused = graph.invoke({"issue_number": 42}, config=cfg)
+    assert paused["__interrupt__"][0].value["kind"] == "high_risk_approval"
+    assert (
+        "src/unexpected_helper.py" in paused["__interrupt__"][0].value["risk_markdown"]
+    )
+    assert "approver" not in review_model.invoked_roles

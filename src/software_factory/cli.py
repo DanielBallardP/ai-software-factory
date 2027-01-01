@@ -26,6 +26,7 @@ from software_factory.graph import (
 )
 from software_factory.llm import build_chat_model
 from software_factory.observability import append_run_audit_log
+from software_factory.risk_policy import find_unmatched_policy_patterns
 from software_factory.sandbox import (
     DockerCommandRunner,
     SandboxError,
@@ -741,6 +742,25 @@ def _check_cli_command(cmd: list[str]) -> tuple[bool, str]:
     return True, first_line[0] if first_line else "ok"
 
 
+def _list_git_tracked_files(repo_path: Path) -> list[str] | None:
+    """Return tracked POSIX paths from `git ls-files`, or None on error."""
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(repo_path), "ls-files"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    return [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+
+
 def _doctor_command(
     args: argparse.Namespace,
     *,
@@ -793,6 +813,35 @@ def _doctor_command(
                 f"[FAIL] Sandbox image missing: {policy.sandbox.image} ({img_detail})"
             )
             ok = False
+
+    base_repo_path = (
+        settings.workspace_dir.resolve() / "repos" / policy.owner / policy.repo_name
+    )
+    if git_ok and (base_repo_path / ".git").exists():
+        tracked = _list_git_tracked_files(base_repo_path)
+        if tracked is not None:
+            unmatched_risk = find_unmatched_policy_patterns(
+                tracked, policy.risk_policy.high_risk_paths
+            )
+            for pattern in unmatched_risk:
+                output_fn(
+                    f"[WARN] Policy risk_policy.high_risk_paths pattern matches 0 "
+                    f"tracked files: {pattern}"
+                )
+            if not unmatched_risk and policy.risk_policy.high_risk_paths:
+                output_fn("[OK] All risk_policy.high_risk_paths patterns match files")
+
+            if policy.ui_review is not None:
+                unmatched_ui = find_unmatched_policy_patterns(
+                    tracked, policy.ui_review.watch_paths
+                )
+                for pattern in unmatched_ui:
+                    output_fn(
+                        f"[WARN] Policy ui_review.watch_paths pattern matches 0 "
+                        f"tracked files: {pattern}"
+                    )
+                if not unmatched_ui:
+                    output_fn("[OK] All ui_review.watch_paths patterns match files")
 
     return 0 if ok else 1
 

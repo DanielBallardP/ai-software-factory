@@ -136,6 +136,7 @@ class RiskPolicy(BaseModel):
 
     max_low_risk_files: int = Field(default=5, ge=1)
     max_low_risk_lines: int = Field(default=250, ge=1)
+    allow_unlisted_test_files: bool = True
     high_risk_paths: list[str] = Field(default_factory=list)
 
 

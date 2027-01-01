@@ -5,13 +5,16 @@ from software_factory.risk_policy import (
     DiffStats,
     compute_diff_stats,
     evaluate_deterministic_risk,
+    find_unmatched_policy_patterns,
     format_risk_markdown,
+    is_test_file,
 )
 from software_factory.state import (
     CommandResult,
     GateReport,
     ReviewFinding,
     RiskDecision,
+    SpecDocument,
     SynthesizedReview,
 )
 
@@ -277,3 +280,91 @@ def test_format_risk_markdown_renders_all_tiers() -> None:
     auto_md = format_risk_markdown(auto_ok)
     assert "LOW RISK (Auto-Merge Eligible)" in auto_md
     assert "**Auto-Merge Eligible:** Yes" in auto_md
+
+
+# --- 4. Spec-to-diff coherence & policy glob lint ---
+
+
+def _sample_spec(affected_files: list[str]) -> SpecDocument:
+    return SpecDocument(
+        status="ready",
+        summary="Update helper module",
+        affected_files=affected_files,
+        technical_plan=["Edit helper module"],
+        acceptance_criteria=["Helper works"],
+        test_plan=["Add unit tests"],
+    )
+
+
+def test_evaluate_deterministic_risk_escalates_unexpected_non_test_files() -> None:
+    spec = _sample_spec(["src/app.py"])
+
+    # Matching spec file + unlisted test file -> still low-risk candidate by default
+    in_scope_diff = _make_diff("src/app.py", added=3, deleted=1) + _make_diff(
+        "tests/test_app.py", added=5, deleted=0
+    )
+    ok_decision = evaluate_deterministic_risk(
+        diff=in_scope_diff,
+        policy=_policy(allow_unlisted_test_files=True),
+        rework_iterations=0,
+        gate_report=_passing_gate(),
+        synthesized_review=_clean_review(),
+        spec=spec,
+    )
+    assert ok_decision.tier == "low"
+
+    # Disabling allow_unlisted_test_files escalates unlisted test files too
+    strict_decision = evaluate_deterministic_risk(
+        diff=in_scope_diff,
+        policy=_policy(allow_unlisted_test_files=False),
+        rework_iterations=0,
+        gate_report=_passing_gate(),
+        synthesized_review=_clean_review(),
+        spec=spec,
+    )
+    assert strict_decision.tier == "high"
+    assert any("tests/test_app.py" in reason for reason in strict_decision.reasons)
+
+    # Touching a non-test file outside spec.affected_files forces HIGH RISK
+    drift_diff = _make_diff("src/app.py", added=2, deleted=0) + _make_diff(
+        "src/unplanned_module.py", added=2, deleted=0
+    )
+    drift_decision = evaluate_deterministic_risk(
+        diff=drift_diff,
+        policy=_policy(),
+        rework_iterations=0,
+        gate_report=_passing_gate(),
+        synthesized_review=_clean_review(),
+        spec=spec,
+    )
+    assert drift_decision.tier == "high"
+    assert drift_decision.decided_by == "deterministic_policy"
+    assert drift_decision.auto_merge_eligible is False
+    assert any(
+        "outside approved spec affected_files" in r and "src/unplanned_module.py" in r
+        for r in drift_decision.reasons
+    )
+
+
+def test_is_test_file_and_find_unmatched_policy_patterns() -> None:
+    assert is_test_file("tests/test_util.py") is True
+    assert is_test_file("src/pkg/test_helper.py") is True
+    assert is_test_file("src/pkg/conftest.py") is True
+    assert is_test_file("frontend/src/app.test.ts") is True
+    assert is_test_file("src/pkg/app.py") is False
+
+    tracked = [
+        "src/project_assistant/auth.py",
+        "src/project_assistant/static/app.js",
+        "pyproject.toml",
+    ]
+    unmatched = find_unmatched_policy_patterns(
+        tracked,
+        [
+            "src/project_assistant/auth.py",
+            "src/project_assistant/guardrails.py",
+            "src/project_assistant/static/**",
+            "deploy/**",
+        ],
+    )
+    assert unmatched == ["src/project_assistant/guardrails.py", "deploy/**"]
