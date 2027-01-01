@@ -25,7 +25,11 @@ from software_factory.graph import (
     open_sqlite_checkpointer,
 )
 from software_factory.llm import build_chat_model
-from software_factory.observability import append_run_audit_log
+from software_factory.observability import (
+    append_run_audit_log,
+    format_economics_table,
+    reconcile_ledger,
+)
 from software_factory.risk_policy import find_unmatched_policy_patterns
 from software_factory.sandbox import (
     DockerCommandRunner,
@@ -150,6 +154,26 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Path to target repo policy YAML (defaults to ASF_CONFIG_PATH).",
+    )
+
+    reconcile_parser = subparsers.add_parser(
+        "reconcile",
+        help=(
+            "Query GitHub for PR outcomes in the provenance ledger and report "
+            "cost per merged PR."
+        ),
+    )
+    reconcile_parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to target repo policy YAML (defaults to ASF_CONFIG_PATH).",
+    )
+    reconcile_parser.add_argument(
+        "--ledger",
+        type=Path,
+        default=None,
+        help="Optional path to provenance JSONL ledger (defaults to workspace ledger).",
     )
     return parser
 
@@ -406,6 +430,7 @@ def _finalize_cli_outcome(
     workspace_root: Path,
     worktree_manager: WorktreeManager,
     command_runner: Any = None,
+    thread_id: str | None = None,
     dry_run: bool,
     keep_worktree: bool,
     output_fn: OutputFn,
@@ -419,6 +444,15 @@ def _finalize_cli_outcome(
     worktree_str = final_state.get("worktree_path")
     risk_decision = final_state.get("risk_decision")
     cost_report = final_state.get("cost_report")
+    issue = final_state.get("issue")
+
+    reviewers_run: list[str] = []
+    if final_state.get("security_review") is not None:
+        reviewers_run.append("security")
+    if final_state.get("code_quality_review") is not None:
+        reviewers_run.append("code_quality")
+    if final_state.get("ui_ux_review") is not None:
+        reviewers_run.append("ui_ux")
 
     if cost_report is not None and cost_report.entries:
         output_fn(
@@ -438,6 +472,23 @@ def _finalize_cli_outcome(
                 status=status,
                 rework_iterations=final_state.get("rework_iteration", 0),
                 cost_report=cost_report,
+                thread_id=thread_id,
+                issue_author=issue.author if issue is not None else None,
+                trigger_actor=issue.trigger_actor if issue is not None else None,
+                trigger_label=policy.intake.trigger_label,
+                policy_hash=final_state.get("policy_hash"),
+                base_sha=final_state.get("base_sha"),
+                head_sha=final_state.get("head_sha"),
+                spec_hash=final_state.get("spec_hash"),
+                spec_approved_by=final_state.get("spec_approved_by"),
+                spec_auto_approved=final_state.get("spec_auto_approved"),
+                gate_report=final_state.get("gate_report"),
+                synthesized_review=final_state.get("synthesized_review"),
+                reviewers_run=reviewers_run,
+                risk_decision=risk_decision,
+                hitl_approved_by=final_state.get("hitl_approved_by"),
+                pr_number=pr.number if pr is not None else None,
+                pr_url=pr.url if pr is not None else None,
             )
         except OSError as exc:
             output_fn(f"Warning: Failed to write audit log: {exc}")
@@ -602,6 +653,7 @@ def _run_command(
         workspace_root=workspace_root,
         worktree_manager=worktree_manager,
         command_runner=command_runner,
+        thread_id=thread_id,
         dry_run=args.dry_run,
         keep_worktree=args.keep_worktree,
         output_fn=output_fn,
@@ -713,6 +765,7 @@ def _resume_command(
         workspace_root=workspace_root,
         worktree_manager=worktree_manager,
         command_runner=command_runner,
+        thread_id=thread_id,
         dry_run=args.dry_run,
         keep_worktree=args.keep_worktree,
         output_fn=output_fn,
@@ -846,6 +899,52 @@ def _doctor_command(
     return 0 if ok else 1
 
 
+def _reconcile_command(
+    args: argparse.Namespace,
+    *,
+    output_fn: OutputFn = print,
+) -> int:
+    try:
+        settings = RuntimeSettings()
+        config_path = args.config or settings.config_path
+        policy = load_repo_policy(config_path)
+    except (OSError, ValueError, ValidationError) as exc:
+        output_fn(f"Configuration error: {exc}")
+        return 1
+
+    if not settings.github_token.strip():
+        output_fn("Configuration error: ASF_GITHUB_TOKEN is required to access GitHub.")
+        return 1
+
+    ledger_path = (
+        args.ledger
+        if args.ledger is not None
+        else settings.workspace_dir.resolve() / "factory_runs.jsonl"
+    )
+    if not ledger_path.exists():
+        output_fn(f"No provenance ledger found at {ledger_path}.")
+        return 0
+
+    try:
+        with RestGitHubClient(
+            owner=policy.owner,
+            repo=policy.repo_name,
+            token=settings.github_token,
+        ) as github_client:
+            summary = reconcile_ledger(
+                ledger_path,
+                repo=policy.repo,
+                default_branch=policy.default_branch,
+                github_client=github_client,
+            )
+    except (OSError, ValueError, GitHubClientError) as exc:
+        output_fn(f"Reconcile failed: {exc}")
+        return 1
+
+    output_fn(format_economics_table(summary))
+    return 0
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -862,6 +961,8 @@ def main(
         return _resume_command(args, input_fn=input_fn, output_fn=output_fn)
     if args.command == "doctor":
         return _doctor_command(args, output_fn=output_fn)
+    if args.command == "reconcile":
+        return _reconcile_command(args, output_fn=output_fn)
 
     output_fn(f"Unknown command: {args.command}")
     return 2

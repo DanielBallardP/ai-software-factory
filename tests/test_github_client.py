@@ -718,3 +718,32 @@ def test_pr_lifecycle_methods_get_ready_close_remove_label_and_user() -> None:
         ),
         ("GET", "/user"),
     ]
+
+
+def test_list_branch_commits_parses_sha_and_message() -> None:
+    seen_params: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_params.update(dict(request.url.params))
+        return httpx.Response(
+            200,
+            json=[
+                {"sha": "aaa111", "commit": {"message": "Revert PR (#12)"}},
+                {"sha": "bbb222", "commit": {"message": "feat: add endpoint"}},
+            ],
+        )
+
+    with RestGitHubClient(
+        owner="DanielBallardP",
+        repo="project-assistant",
+        token="tok",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        commits = client.list_branch_commits("main", since="2027-01-01T00:00:00Z")
+
+    assert seen_params["sha"] == "main"
+    assert seen_params["since"] == "2027-01-01T00:00:00Z"
+    assert commits == [
+        {"sha": "aaa111", "message": "Revert PR (#12)"},
+        {"sha": "bbb222", "message": "feat: add endpoint"},
+    ]
