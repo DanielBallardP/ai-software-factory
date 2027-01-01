@@ -468,6 +468,33 @@ class WorktreeManager:
         )
         return WorktreeInfo(issue_number=issue_number, branch=branch, path=target)
 
+    def get_head_sha(self, repo_path: Path) -> str:
+        """Return the full 40-char commit SHA at HEAD of repo_path."""
+        sha = self._run_git(["rev-parse", "HEAD"], cwd=repo_path).strip()
+        if not sha:
+            raise SandboxError(f"Could not resolve HEAD SHA in {repo_path}")
+        return sha
+
+    def get_changed_files_between(
+        self, repo_path: Path, old_sha: str, new_sha: str
+    ) -> list[str]:
+        """Return repo-relative POSIX paths modified between two commits."""
+        if not old_sha.strip() or not new_sha.strip():
+            raise ValueError("old_sha and new_sha must be non-empty")
+        output = self._run_git(
+            ["diff", "--name-only", f"{old_sha.strip()}..{new_sha.strip()}"],
+            cwd=repo_path,
+        )
+        paths: list[str] = []
+        for line in output.splitlines():
+            cleaned = line.strip().replace("\\", "/")
+            while cleaned.startswith("./"):
+                cleaned = cleaned[2:]
+            cleaned = cleaned.lstrip("/")
+            if cleaned:
+                paths.append(cleaned)
+        return sorted(set(paths))
+
     def get_diff(self, worktree_path: Path) -> str:
         """Return unified diff vs HEAD, including newly created untracked files."""
         self._run_git(["add", "-N", "."], cwd=worktree_path)

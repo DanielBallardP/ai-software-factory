@@ -9,11 +9,12 @@ httpx.MockTransport.
 from collections.abc import Sequence
 from contextlib import suppress
 from typing import Any, Literal, Protocol
+from urllib.parse import quote
 
 import httpx
 
 from software_factory.config import IntakePolicy
-from software_factory.state import IssueInput, PullRequestResult
+from software_factory.state import IssueInput, PullRequestResult, PullRequestStatus
 
 GITHUB_API_VERSION = "2022-11-28"
 _MAX_EVENT_PAGES = 10
@@ -96,7 +97,17 @@ class GitHubClient(Protocol):
 
     def add_labels(self, issue_number: int, labels: Sequence[str]) -> None: ...
 
+    def remove_label(self, issue_number: int, label: str) -> None: ...
+
     def request_reviewers(self, pr_number: int, reviewers: Sequence[str]) -> None: ...
+
+    def get_pull_request(self, pr_number: int) -> PullRequestStatus: ...
+
+    def mark_pr_ready_for_review(self, pr_node_id: str) -> None: ...
+
+    def close_pull_request(self, pr_number: int) -> None: ...
+
+    def get_authenticated_user(self) -> str: ...
 
     def enable_auto_merge(
         self,
@@ -183,6 +194,9 @@ class RestGitHubClient:
             raise GitHubClientError(
                 f"GitHub API {method} {path} failed: {type(exc).__name__}"
             ) from exc
+
+        if response.status_code == 204 or not response.content:
+            return None
 
         try:
             return response.json()
@@ -352,18 +366,34 @@ class RestGitHubClient:
                 return item
         return None
 
-    def _mark_pr_ready_for_review(self, pr_node_id: str) -> bool:
-        """Best-effort GraphQL conversion of a Draft PR to ready-for-review."""
+    def mark_pr_ready_for_review(self, pr_node_id: str) -> None:
+        """Convert a Draft PR to ready-for-review via GraphQL (fail-closed)."""
+        cleaned_id = pr_node_id.strip()
+        if not cleaned_id:
+            raise ValueError("pr_node_id must be non-empty")
+
         payload = self._request(
             "POST",
             "/graphql",
             json={
                 "query": _MARK_READY_FOR_REVIEW_MUTATION,
-                "variables": {"pullRequestId": pr_node_id},
+                "variables": {"pullRequestId": cleaned_id},
             },
         )
-        if not isinstance(payload, dict) or payload.get("errors"):
-            return False
+        if not isinstance(payload, dict):
+            raise GitHubClientError("Unexpected GraphQL response payload")
+
+        errors = payload.get("errors")
+        if isinstance(errors, list) and errors:
+            messages = [
+                str(err.get("message", err)) if isinstance(err, dict) else str(err)
+                for err in errors
+            ]
+            raise GitHubClientError(
+                "GitHub GraphQL markPullRequestReadyForReview failed: "
+                + "; ".join(messages)
+            )
+
         data = payload.get("data")
         mutation = (
             data.get("markPullRequestReadyForReview")
@@ -371,7 +401,19 @@ class RestGitHubClient:
             else None
         )
         pr_data = mutation.get("pullRequest") if isinstance(mutation, dict) else None
-        return isinstance(pr_data, dict) and pr_data.get("isDraft") is False
+        if not isinstance(pr_data, dict) or pr_data.get("isDraft") is not False:
+            raise GitHubClientError(
+                "GitHub GraphQL markPullRequestReadyForReview did not confirm "
+                "isDraft=false"
+            )
+
+    def _mark_pr_ready_for_review(self, pr_node_id: str) -> bool:
+        """Best-effort GraphQL conversion of a Draft PR to ready-for-review."""
+        try:
+            self.mark_pr_ready_for_review(pr_node_id)
+        except (GitHubClientError, ValueError):
+            return False
+        return True
 
     def create_pull_request(
         self,
@@ -432,6 +474,85 @@ class RestGitHubClient:
             self._repo_path(f"issues/{issue_number}/labels"),
             json={"labels": cleaned},
         )
+
+    def remove_label(self, issue_number: int, label: str) -> None:
+        """Remove a single label from a GitHub issue or pull request."""
+        if issue_number < 1:
+            raise ValueError("issue_number must be at least 1")
+        cleaned = label.strip()
+        if not cleaned:
+            raise ValueError("label must be non-empty")
+
+        encoded = quote(cleaned, safe="")
+        self._request(
+            "DELETE",
+            self._repo_path(f"issues/{issue_number}/labels/{encoded}"),
+        )
+
+    def get_pull_request(self, pr_number: int) -> PullRequestStatus:
+        """Fetch live GitHub pull request state, head SHA, draft, and merge status."""
+        if pr_number < 1:
+            raise ValueError("pr_number must be at least 1")
+
+        data = self._request("GET", self._repo_path(f"pulls/{pr_number}"))
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("number"), int)
+            or not isinstance(data.get("html_url"), str)
+            or not isinstance(data.get("state"), str)
+        ):
+            raise GitHubClientError(
+                f"Unexpected pull request payload for PR #{pr_number}"
+            )
+
+        head = data.get("head")
+        head_sha = (
+            head.get("sha", "").strip()
+            if isinstance(head, dict) and isinstance(head.get("sha"), str)
+            else ""
+        )
+        raw_node_id = data.get("node_id")
+        node_id = (
+            raw_node_id.strip()
+            if isinstance(raw_node_id, str) and raw_node_id.strip()
+            else None
+        )
+        merged_at = data.get("merged_at")
+        merge_commit_sha = data.get("merge_commit_sha")
+
+        return PullRequestStatus(
+            number=data["number"],
+            url=data["html_url"],
+            state=data["state"],
+            draft=bool(data.get("draft", False)),
+            head_sha=head_sha,
+            node_id=node_id,
+            merged=bool(data.get("merged", bool(merged_at))),
+            merged_at=merged_at if isinstance(merged_at, str) else None,
+            merge_commit_sha=(
+                merge_commit_sha if isinstance(merge_commit_sha, str) else None
+            ),
+        )
+
+    def close_pull_request(self, pr_number: int) -> None:
+        """Close an open pull request on GitHub."""
+        if pr_number < 1:
+            raise ValueError("pr_number must be at least 1")
+        self._request(
+            "PATCH",
+            self._repo_path(f"pulls/{pr_number}"),
+            json={"state": "closed"},
+        )
+
+    def get_authenticated_user(self) -> str:
+        """Return the login of the user authenticated by the GitHub token."""
+        data = self._request("GET", "/user")
+        if not isinstance(data, dict) or not isinstance(data.get("login"), str):
+            raise GitHubClientError("Unexpected /user payload from GitHub API")
+        login = data["login"].strip()
+        if not login:
+            raise GitHubClientError("Empty login returned from GitHub /user API")
+        return login
 
     def request_reviewers(self, pr_number: int, reviewers: Sequence[str]) -> None:
         """Request GitHub PR review from one or more user logins."""

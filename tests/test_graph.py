@@ -21,7 +21,9 @@ from software_factory.config import (
 )
 from software_factory.github_client import GitHubClientError, MergeMethod
 from software_factory.graph import (
+    HIGH_RISK_APPROVED_LABEL,
     HIGH_RISK_LABEL,
+    REJECTED_LABEL,
     FactoryDependencies,
     build_factory_graph,
     build_memory_checkpointer,
@@ -32,6 +34,7 @@ from software_factory.state import (
     CommandResult,
     IssueInput,
     PullRequestResult,
+    PullRequestStatus,
     ReviewerOutput,
     ReviewFinding,
     SpecDocument,
@@ -149,15 +152,26 @@ class FakeGitHubClient:
         *,
         pr_node_id: str | None = "PR_kwDO_test_99",
         auto_merge_error: Exception | None = None,
+        live_head_sha: str | None = None,
+        live_pr_state: str = "open",
+        live_pr_draft: bool | None = None,
+        authenticated_user: str = "DanielBallardP",
     ) -> None:
         self._issue = issue
         self._pr_node_id = pr_node_id
         self._auto_merge_error = auto_merge_error
+        self.live_head_sha = live_head_sha
+        self.live_pr_state = live_pr_state
+        self.live_pr_draft = live_pr_draft
+        self.authenticated_user = authenticated_user
         self.comments: list[tuple[int, str]] = []
         self.created_prs: list[dict[str, Any]] = []
         self.labels: list[tuple[int, list[str]]] = []
+        self.removed_labels: list[tuple[int, str]] = []
         self.requested_reviewers: list[tuple[int, list[str]]] = []
         self.auto_merge_calls: list[tuple[str, MergeMethod]] = []
+        self.ready_for_review_calls: list[str] = []
+        self.closed_prs: list[int] = []
 
     def fetch_issue(self, issue_number: int, *, trigger_label: str) -> IssueInput:
         assert issue_number == self._issue.number
@@ -184,6 +198,13 @@ class FakeGitHubClient:
                 "draft": draft,
             }
         )
+        if self.live_head_sha is None:
+            for line in body.splitlines():
+                if line.startswith("- **Head SHA:** `") and line.endswith("`"):
+                    self.live_head_sha = line.split("`")[1]
+                    break
+        if self.live_pr_draft is None:
+            self.live_pr_draft = draft
         return PullRequestResult(
             number=99,
             url="https://github.com/DanielBallardP/project-assistant/pull/99",
@@ -195,8 +216,32 @@ class FakeGitHubClient:
     def add_labels(self, issue_number: int, labels: Sequence[str]) -> None:
         self.labels.append((issue_number, list(labels)))
 
+    def remove_label(self, issue_number: int, label: str) -> None:
+        self.removed_labels.append((issue_number, label))
+
     def request_reviewers(self, pr_number: int, reviewers: Sequence[str]) -> None:
         self.requested_reviewers.append((pr_number, list(reviewers)))
+
+    def get_pull_request(self, pr_number: int) -> PullRequestStatus:
+        return PullRequestStatus(
+            number=pr_number,
+            url=f"https://github.com/DanielBallardP/project-assistant/pull/{pr_number}",
+            state=self.live_pr_state,
+            draft=bool(self.live_pr_draft),
+            head_sha=self.live_head_sha or "",
+            node_id=self._pr_node_id,
+        )
+
+    def mark_pr_ready_for_review(self, pr_node_id: str) -> None:
+        self.ready_for_review_calls.append(pr_node_id)
+        self.live_pr_draft = False
+
+    def close_pull_request(self, pr_number: int) -> None:
+        self.closed_prs.append(pr_number)
+        self.live_pr_state = "closed"
+
+    def get_authenticated_user(self) -> str:
+        return self.authenticated_user
 
     def enable_auto_merge(
         self,
@@ -1018,19 +1063,34 @@ def test_graph_high_risk_deterministic_skips_approver_and_pauses_hitl(
     assert gh_ok.auto_merge_calls == []
     assert len(gh_ok.created_prs) == 1
     assert gh_ok.created_prs[0]["title"].startswith("[High Risk]")
+    assert gh_ok.created_prs[0]["draft"] is True
     assert gh_ok.labels == [(99, [HIGH_RISK_LABEL])]
     assert gh_ok.requested_reviewers == [(99, ["DanielBallardP"])]
+    assert payload["head_sha"] == paused["head_sha"]
+    assert payload["spec_hash"] == paused["spec_hash"]
+    assert payload["policy_hash"] == paused["policy_hash"]
 
-    resumed_ok = graph_ok.invoke(Command(resume=True), config=cfg_ok)
+    resumed_ok = graph_ok.invoke(
+        Command(resume={"approved": True, "actor": "DanielBallardP", "reason": "LGTM"}),
+        config=cfg_ok,
+    )
     assert resumed_ok["status"] == "pr_opened"
     assert resumed_ok["hitl_approved"] is True
+    assert resumed_ok["hitl_approved_by"] == "DanielBallardP"
+    assert resumed_ok["pr"].draft is False
+    assert gh_ok.ready_for_review_calls == ["PR_kwDO_test_99"]
+    assert gh_ok.removed_labels == [(99, HIGH_RISK_LABEL)]
+    assert (99, [HIGH_RISK_APPROVED_LABEL]) in gh_ok.labels
     assert len(gh_ok.created_prs) == 1  # Replay-safe: PR never created twice
     assert len(gh_ok.comments) == 1
     assert "Human sign-off granted" in gh_ok.comments[0][1]
+    assert paused["head_sha"] in gh_ok.comments[0][1]
+    assert "DanielBallardP" in gh_ok.comments[0][1]
+    assert "LGTM" in gh_ok.comments[0][1]
 
     wt_ok.remove_worktree(Path(resumed_ok["worktree_path"]))
 
-    # 2. Reject at HITL gateway -> stops cleanly with status="rejected"
+    # 2. Reject at HITL gateway -> closes PR on GitHub & stops cleanly with rejected
     gh_rej = FakeGitHubClient(injected_issue)
     wt_rej = LocalWorktreeManager(git_repo, tmp_path / "wt-rej")
     graph_rej = build_factory_graph(
@@ -1055,10 +1115,26 @@ def test_graph_high_risk_deterministic_skips_approver_and_pauses_hitl(
     paused_rej = graph_rej.invoke({"issue_number": 42}, config=cfg_rej)
     assert "__interrupt__" in paused_rej
 
-    resumed_rej = graph_rej.invoke(Command(resume=False), config=cfg_rej)
+    resumed_rej = graph_rej.invoke(
+        Command(
+            resume={
+                "approved": False,
+                "actor": "DanielBallardP",
+                "reason": "Too risky",
+            }
+        ),
+        config=cfg_rej,
+    )
     assert resumed_rej["status"] == "rejected"
     assert resumed_rej["hitl_approved"] is False
+    assert resumed_rej["hitl_approved_by"] == "DanielBallardP"
     assert "High-risk PR rejected" in resumed_rej["error"]
+    assert "Too risky" in resumed_rej["error"]
+    assert gh_rej.closed_prs == [99]
+    assert gh_rej.removed_labels == [(99, HIGH_RISK_LABEL)]
+    assert (99, [REJECTED_LABEL]) in gh_rej.labels
+    assert len(gh_rej.comments) == 1
+    assert "Too risky" in gh_rej.comments[0][1]
 
 
 def test_graph_approver_semantic_escalation_routes_to_hitl_without_auto_merge(
@@ -1132,7 +1208,11 @@ def test_graph_sqlite_checkpointer_survives_process_restart_strict_msgpack(
         assert len(gh1.created_prs) == 1
 
     # Simulate fresh CLI invocation (`factory resume`) against the same SQLite DB
-    gh2 = FakeGitHubClient(_make_issue())
+    gh2 = FakeGitHubClient(
+        _make_issue(),
+        live_head_sha=paused["head_sha"],
+        live_pr_draft=True,
+    )
     wt2 = LocalWorktreeManager(git_repo, tmp_path / "wt")
     with open_sqlite_checkpointer(db_path) as checkpointer2:
         graph2 = build_factory_graph(
@@ -1399,3 +1479,110 @@ def test_graph_dependency_sync_requires_human_spec_approval_not_auto_approve(
     # pyproject.toml change still triggers Stage 5 HIGH RISK HITL!
     assert paused_hr.get("__interrupt__")[0].value["kind"] == "high_risk_approval"
     assert runner2.sync_calls == 1
+
+
+def test_graph_hitl_approval_fails_closed_on_head_sha_drift_or_closed_pr(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    """Mutating the PR head SHA between pause and resume must refuse approval."""
+    auth_edit = _edit_file_responses(
+        "src/project_assistant/auth.py",
+        "AUTH_STRICT = True\n",
+    )
+    gh = FakeGitHubClient(_make_issue())
+    wt = LocalWorktreeManager(git_repo, tmp_path / "wt")
+    graph = build_factory_graph(
+        FactoryDependencies(
+            policy=_make_policy(),
+            github_client=gh,
+            worktree_manager=wt,
+            command_runner=FakeCommandRunner(_passing_gate()),
+            spec_model=FakeSpecModel(_ready_spec()),
+            builder_model=FakeBuilderModel(auth_edit),
+            review_model=FakeReviewModel(),
+        ),
+        checkpointer=build_memory_checkpointer(),
+    )
+    cfg = {"configurable": {"thread_id": "sha-drift-42"}}
+    paused = graph.invoke({"issue_number": 42}, config=cfg)
+    assert paused["__interrupt__"][0].value["kind"] == "high_risk_approval"
+    assert gh.created_prs[0]["draft"] is True
+
+    # Simulate an out-of-band commit pushed to the PR branch on GitHub
+    gh.live_head_sha = "deadbeef" * 5
+    res = graph.invoke(
+        Command(resume={"approved": True, "actor": "DanielBallardP"}),
+        config=cfg,
+    )
+    assert res["status"] == "escalated"
+    assert res["hitl_approved"] is False
+    assert "SHA drift detected" in res["error"]
+    assert gh.ready_for_review_calls == []
+
+
+def test_graph_stage2_resume_detects_base_branch_drift_on_affected_files(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    """Base branch moving on spec.affected_files while paused escalates fail-closed."""
+    gh = FakeGitHubClient(_make_issue())
+    wt = LocalWorktreeManager(git_repo, tmp_path / "wt")
+    graph = build_factory_graph(
+        FactoryDependencies(
+            policy=_make_policy(require_spec_approval=True),
+            github_client=gh,
+            worktree_manager=wt,
+            command_runner=FakeCommandRunner(_passing_gate()),
+            spec_model=FakeSpecModel(_ready_spec()),
+            builder_model=FakeBuilderModel(_edit_value_responses(2)),
+            review_model=FakeReviewModel(),
+            dry_run=True,
+        ),
+        checkpointer=build_memory_checkpointer(),
+    )
+    cfg = {"configurable": {"thread_id": "base-drift-42"}}
+    paused = graph.invoke({"issue_number": 42}, config=cfg)
+    assert paused["__interrupt__"][0].value["kind"] == "spec_approval"
+
+    # Advance base repo on an affected file (src/app.py) while paused
+    (git_repo / "src" / "app.py").write_text("VALUE = 99\n", encoding="utf-8")
+    _git(git_repo, "add", "src/app.py")
+    _git(git_repo, "commit", "-m", "concurrent main change to src/app.py")
+
+    res = graph.invoke(Command(resume=True), config=cfg)
+    assert res["status"] == "escalated"
+    assert "Base branch moved on spec affected_files" in res["error"]
+    assert "src/app.py" in res["error"]
+
+
+def test_graph_stage2_resume_allows_base_branch_move_on_unrelated_files(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    """Unrelated base branch commits during pause update base_sha and proceed."""
+    gh = FakeGitHubClient(_make_issue())
+    wt = LocalWorktreeManager(git_repo, tmp_path / "wt")
+    graph = build_factory_graph(
+        FactoryDependencies(
+            policy=_make_policy(require_spec_approval=True),
+            github_client=gh,
+            worktree_manager=wt,
+            command_runner=FakeCommandRunner(_passing_gate()),
+            spec_model=FakeSpecModel(_ready_spec()),
+            builder_model=FakeBuilderModel(_edit_value_responses(2)),
+            review_model=FakeReviewModel(),
+            dry_run=True,
+        ),
+        checkpointer=build_memory_checkpointer(),
+    )
+    cfg = {"configurable": {"thread_id": "base-unrelated-42"}}
+    paused = graph.invoke({"issue_number": 42}, config=cfg)
+    initial_base = paused["base_sha"]
+
+    (git_repo / "UNRELATED.md").write_text("docs update\n", encoding="utf-8")
+    _git(git_repo, "add", "UNRELATED.md")
+    _git(git_repo, "commit", "-m", "unrelated docs commit")
+    expected_new_base = _git(git_repo, "rev-parse", "HEAD")
+
+    res = graph.invoke(Command(resume=True), config=cfg)
+    assert res["status"] == "pr_opened"
+    assert res["base_sha"] == expected_new_base
+    assert res["base_sha"] != initial_base
